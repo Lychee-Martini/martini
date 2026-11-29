@@ -8,9 +8,9 @@
     - LycheeMartini.Martini.locale.en-US.yaml (DefaultLocale manifest)
     - LycheeMartini.Martini.installer.yaml (Installer manifest)
 
-    It computes the SHA256 hashes of release binaries (from GitHub Releases or local builds),
-    validates the manifests using `winget validate`, and can automatically submit a Pull Request
-    to microsoft/winget-pkgs from an organization fork (https://github.com/Lychee-Martini/winget-pkgs).
+    It downloads/locates release archives, extracts and inspects each martini.exe PE Import Table
+    and startup exit code, computes SHA256 hashes, validates manifests using `winget validate`,
+    and can submit or update a Pull Request on microsoft/winget-pkgs from a fork.
 
 .PARAMETER Version
     The package version to publish (defaults to the version defined in Cargo.toml).
@@ -29,10 +29,27 @@
 
 .PARAMETER Token
     GitHub Personal Access Token (PAT) with repo / public_repo permissions.
-    Can also be provided via $env:WINGET_TOKEN or $env:GITHUB_TOKEN.
+    Falls back to $env:WINGET_TOKEN, $env:GITHUB_TOKEN, or `gh auth token`.
+
+.PARAMETER BranchName
+    Optional override for the fork branch name (defaults to 'martini-<Version>' or 'martini-cuda-<Version>').
+
+.PARAMETER PrTitle
+    Optional override for the Pull Request title when creating a new PR.
+
+.PARAMETER AllowDynamicCrt
+    Allow legacy dynamic-CRT binaries (such as v0.1.1) by automatically adding per-architecture
+    Microsoft.VCRedist.2015+.<arch> PackageDependencies instead of failing the PE import check.
+
+.PARAMETER IncludeVcRedist
+    Explicitly include per-architecture Microsoft.VCRedist.2015+.<arch> PackageDependencies.
+
+.PARAMETER Cuda
+    Switch to generate and publish manifests for the CUDA GPU-accelerated edition
+    (defaults PackageIdentifier to 'LycheeMartini.Martini.CUDA' targeting *-x86_64-windows-cuda.zip).
 
 .PARAMETER Submit
-    Switch to submit the manifest directly to microsoft/winget-pkgs via a Pull Request from the fork.
+    Switch to submit (or update) a Pull Request to microsoft/winget-pkgs from the fork.
 
 .PARAMETER OpenPR
     Switch to open the submitted PR in your default web browser.
@@ -40,25 +57,17 @@
 .PARAMETER SkipValidation
     Switch to skip local `winget validate` validation.
 
-.PARAMETER Cuda
-    Switch to generate and publish manifests for the CUDA GPU-accelerated edition
-    (defaults PackageIdentifier to 'LycheeMartini.Martini.CUDA' targeting *-x86_64-windows-cuda.zip).
-
 .EXAMPLE
     # 1. Generate and validate manifests locally for the current version:
     .\publish-winget.ps1
 
 .EXAMPLE
-    # 2. Generate and validate manifests for the CUDA edition:
-    .\publish-winget.ps1 -Cuda
+    # 2. Generate and validate manifests for legacy v0.1.1 with VCRedist dependencies:
+    .\publish-winget.ps1 -Version 0.1.1 -AllowDynamicCrt
 
 .EXAMPLE
-    # 3. Test manifest generation against an existing release (e.g. v0.1.0):
-    .\publish-winget.ps1 -Version 0.1.0
-
-.EXAMPLE
-    # 4. Submit PR to microsoft/winget-pkgs using Lychee-Martini fork:
-    .\publish-winget.ps1 -Submit -Token "ghp_xxxx"
+    # 3. Submit PR to microsoft/winget-pkgs for v0.1.2:
+    .\publish-winget.ps1 -Version 0.1.2 -Submit
 #>
 
 [CmdletBinding()]
@@ -69,6 +78,10 @@ param(
     [string]$Repo = "Lychee-Martini/martini",
     [string]$OutputDir = "target/winget-manifests",
     [string]$Token,
+    [string]$BranchName,
+    [string]$PrTitle,
+    [switch]$AllowDynamicCrt,
+    [switch]$IncludeVcRedist,
     [switch]$Cuda,
     [switch]$Submit,
     [switch]$OpenPR,
@@ -76,6 +89,100 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-PeImportedDlls {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExePath
+    )
+
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "Invalid PE header (missing MZ) in '$ExePath'"
+    }
+
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -le 0 -or ($peOffset + 24) -ge $bytes.Length) {
+        throw "Invalid PE offset in '$ExePath'"
+    }
+    if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "Invalid PE signature in '$ExePath'"
+    }
+
+    $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+    $importRvaOffset = switch ($magic) {
+        0x10B { $peOffset + 24 + 104 } # PE32
+        0x20B { $peOffset + 24 + 120 } # PE32+
+        default { throw ("Unsupported PE optional header magic 0x{0:X} in '{1}'" -f $magic, $ExePath) }
+    }
+
+    $importRva = [BitConverter]::ToUInt32($bytes, $importRvaOffset)
+    if ($importRva -eq 0) {
+        return @()
+    }
+
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $optHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $secTable = $peOffset + 24 + $optHeaderSize
+
+    $rvaToOffset = {
+        param([uint32]$Rva)
+        for ($i = 0; $i -lt $numSections; $i++) {
+            $s = $secTable + ($i * 40)
+            $vsize = [BitConverter]::ToUInt32($bytes, $s + 8)
+            $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+            $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+            $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+            $span = [Math]::Max($vsize, $rawSize)
+            if ($Rva -ge $va -and $Rva -lt ($va + $span)) {
+                return [int]($rawPtr + ($Rva - $va))
+            }
+        }
+        return -1
+    }
+
+    $impOff = & $rvaToOffset $importRva
+    $dlls = [System.Collections.Generic.List[string]]::new()
+
+    while ($impOff -ge 0 -and ($impOff + 20) -le $bytes.Length) {
+        $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
+        if ($nameRva -eq 0) {
+            break
+        }
+        $nameOff = & $rvaToOffset $nameRva
+        if ($nameOff -lt 0) {
+            throw "Failed to map imported DLL RVA in '$ExePath'"
+        }
+        $end = $nameOff
+        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) {
+            $end++
+        }
+        $dllName = [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff).ToLowerInvariant()
+        $dlls.Add($dllName)
+        $impOff += 20
+    }
+
+    return $dlls.ToArray()
+}
+
+function Test-HostCanExecuteArch {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Arch
+    )
+
+    $hostArch = $env:PROCESSOR_ARCHITECTURE
+    if ($hostArch -eq "AMD64") {
+        return $Arch -in @("x64", "x86")
+    }
+    if ($hostArch -eq "ARM64") {
+        return $Arch -eq "arm64"
+    }
+    if ($hostArch -eq "x86") {
+        return $Arch -eq "x86"
+    }
+    return $false
+}
 
 if (-not $PackageIdentifier) {
     $PackageIdentifier = if ($Cuda) { "LycheeMartini.Martini.CUDA" } else { "LycheeMartini.Martini" }
@@ -87,6 +194,17 @@ if (-not $Token) {
         $Token = $env:WINGET_TOKEN
     } elseif ($env:GITHUB_TOKEN) {
         $Token = $env:GITHUB_TOKEN
+    } elseif (Get-Command gh -ErrorAction SilentlyContinue) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $ghToken = & gh auth token 2>$null
+            if ($LASTEXITCODE -eq 0 -and $ghToken) {
+                $Token = ($ghToken | Out-String).Trim()
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
 }
 
@@ -116,8 +234,6 @@ Write-Host " Fork Owner: $ForkOwner (https://github.com/$ForkOwner/winget-pkgs)"
 Write-Host "==========================================================" -ForegroundColor Green
 
 # 3. Create manifest directory structure: manifests/<first_char>/<Publisher>/<Package>/<SubPackage>/<Version>/
-# e.g.: target/winget-manifests/l/LycheeMartini/Martini/0.1.2/
-#   or: target/winget-manifests/l/LycheeMartini/Martini/CUDA/0.1.2/
 $parts = $PackageIdentifier.Split('.')
 $publisher = $parts[0]
 $idPath = $PackageIdentifier -replace '\.', '/'
@@ -131,7 +247,7 @@ if (Test-Path $targetManifestDir) {
 }
 New-Item -ItemType Directory -Force -Path $targetManifestDir | Out-Null
 
-# 4. Resolve download URLs and SHA256 hashes
+# 4. Resolve download URLs, SHA256 hashes, and inspect packaged binaries
 $headers = @{
     "User-Agent" = "Martini-WinGet-Publisher"
 }
@@ -186,6 +302,7 @@ foreach ($item in $architectures) {
     $expectedFileName = "martini-$tag-$suffix"
     $downloadUrl = "https://github.com/$Repo/releases/download/$tag/$expectedFileName"
     $sha256 = $null
+    $archivePath = $null
 
     # Check if asset exists on GitHub release
     $assetFound = $false
@@ -200,9 +317,10 @@ foreach ($item in $architectures) {
 
     $localPath = Join-Path $tempDir $expectedFileName
     if ($assetFound) {
-        Write-Host "  Downloading $expectedFileName to compute SHA256..." -ForegroundColor Gray
+        Write-Host "  Downloading $expectedFileName to compute SHA256 and inspect PE binary..." -ForegroundColor Gray
         Invoke-WebRequest -Uri $downloadUrl -OutFile $localPath -UseBasicParsing
-        $hashObj = Get-FileHash -Path $localPath -Algorithm SHA256
+        $archivePath = $localPath
+        $hashObj = Get-FileHash -Path $archivePath -Algorithm SHA256
         $sha256 = $hashObj.Hash.ToUpper()
         Write-Host "  [$arch] SHA256: $sha256" -ForegroundColor Green
     } else {
@@ -215,7 +333,8 @@ foreach ($item in $architectures) {
         foreach ($candidate in $localSearchPaths) {
             if (Test-Path $candidate) {
                 Write-Host "  Found local artifact: $candidate" -ForegroundColor Green
-                $hashObj = Get-FileHash -Path $candidate -Algorithm SHA256
+                $archivePath = $candidate
+                $hashObj = Get-FileHash -Path $archivePath -Algorithm SHA256
                 $sha256 = $hashObj.Hash.ToUpper()
                 Write-Host "  [$arch] SHA256 (from local): $sha256" -ForegroundColor Green
                 break
@@ -223,11 +342,59 @@ foreach ($item in $architectures) {
         }
     }
 
-    if ($sha256) {
+    if ($sha256 -and $archivePath) {
+        # Extract and inspect martini.exe PE Import Table + host smoke run
+        $extractDir = Join-Path $tempDir "extracted-$arch"
+        if (Test-Path $extractDir) {
+            Remove-Item -Recurse -Force $extractDir
+        }
+        Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+
+        $exePath = Join-Path $extractDir "martini.exe"
+        if (-not (Test-Path $exePath)) {
+            throw "Archive '$expectedFileName' does not contain 'martini.exe' at root (expected by NestedInstallerFiles RelativeFilePath)."
+        }
+
+        $importedDlls = Get-PeImportedDlls -ExePath $exePath
+        $vcRuntimeDlls = @($importedDlls | Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win-crt-)' })
+        $needsVcRedist = [bool]$IncludeVcRedist
+
+        if ($vcRuntimeDlls.Count -gt 0) {
+            $dllListText = $vcRuntimeDlls -join ", "
+            if ($AllowDynamicCrt -or $IncludeVcRedist) {
+                $needsVcRedist = $true
+                Write-Host "  [$arch] Dynamic VC++ CRT imports detected ($dllListText); adding Microsoft.VCRedist.2015+.$arch dependency." -ForegroundColor Yellow
+            } else {
+                throw "[$arch] martini.exe dynamically imports VC++ runtime DLL(s): $dllListText. Without VC++ Redistributable this causes WinGet exit code -1073741515 (STATUS_DLL_NOT_FOUND). Rebuild with +crt-static or pass -AllowDynamicCrt."
+            }
+        } else {
+            Write-Host "  [$arch] PE check passed: zero VC++ Redistributable DLL imports ($($importedDlls -join ', '))." -ForegroundColor Green
+        }
+
+        if (Test-HostCanExecuteArch -Arch $arch) {
+            $stdoutLog = Join-Path $tempDir "smoke-stdout-$arch.txt"
+            $stderrLog = Join-Path $tempDir "smoke-stderr-$arch.txt"
+
+            $verProc = Start-Process -FilePath $exePath -ArgumentList "--version" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+            if ($verProc.ExitCode -ne 0) {
+                throw "[$arch] Smoke check failed: '$exePath --version' exited with $($verProc.ExitCode)."
+            }
+
+            $bareProc = Start-Process -FilePath $exePath -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+            $allowedBareExitCodes = if ($AllowDynamicCrt) { @(0, 1, 2) } else { @(0) }
+            if ($bareProc.ExitCode -notin $allowedBareExitCodes) {
+                throw "[$arch] Smoke check failed: bare '$exePath' exited with $($bareProc.ExitCode) (expected $($allowedBareExitCodes -join '/'))."
+            }
+            Write-Host "  [$arch] Host smoke check passed (bare exit=$($bareProc.ExitCode))." -ForegroundColor Green
+        } else {
+            Write-Host "  [$arch] Skipping host execution smoke check on $($env:PROCESSOR_ARCHITECTURE) host." -ForegroundColor Gray
+        }
+
         $installersList.Add([PSCustomObject]@{
             Arch = $arch
             Url = $downloadUrl
             Sha256 = $sha256
+            NeedsVcRedist = $needsVcRedist
         })
     } else {
         Write-Host "  (Asset $expectedFileName not found, skipping architecture $arch)" -ForegroundColor Yellow
@@ -242,24 +409,26 @@ if ($installersList.Count -eq 0) {
         Arch = "x64"
         Url = "https://github.com/$Repo/releases/download/$tag/martini-$tag-$placeholderSuffix"
         Sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+        NeedsVcRedist = [bool]$IncludeVcRedist
     })
 }
 
-# 5. Generate Manifest Files
-Write-Host "==> Generating WinGet YAML manifests in $targetManifestDir..." -ForegroundColor Cyan
+# 5. Generate Manifest Files (Schema 1.9.0, UTF-8 without BOM)
+Write-Host "==> Generating WinGet YAML manifests (1.9.0) in $targetManifestDir..." -ForegroundColor Cyan
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # 5.1 Version Manifest
 $versionYamlPath = Join-Path $targetManifestDir "$PackageIdentifier.yaml"
 $versionYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.version.1.9.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.6.0
+ManifestVersion: 1.9.0
 "@
-Set-Content -Path $versionYamlPath -Value $versionYaml -Encoding UTF8
+[System.IO.File]::WriteAllText($versionYamlPath, ($versionYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
 # 5.2 Locale Manifest
 $displayPackageName = if ($Cuda) { "Martini (CUDA)" } else { "Martini" }
@@ -284,7 +453,7 @@ $extraTags = if ($Cuda) {
 
 $localeYamlPath = Join-Path $targetManifestDir "$PackageIdentifier.locale.en-US.yaml"
 $localeYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
@@ -306,15 +475,15 @@ Tags:
   - pdf
   - markdown$extraTags
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.9.0
 "@
-Set-Content -Path $localeYamlPath -Value $localeYaml -Encoding UTF8
+[System.IO.File]::WriteAllText($localeYamlPath, ($localeYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
 # 5.3 Installer Manifest
 $installerYamlPath = Join-Path $targetManifestDir "$PackageIdentifier.installer.yaml"
 $installersYamlBlocks = @()
 foreach ($inst in $installersList) {
-    $installersYamlBlocks += @"
+    $block = @"
   - Architecture: $($inst.Arch)
     NestedInstallerFiles:
       - RelativeFilePath: martini.exe
@@ -322,12 +491,22 @@ foreach ($inst in $installersList) {
     InstallerUrl: $($inst.Url)
     InstallerSha256: $($inst.Sha256)
 "@
+    if ($inst.NeedsVcRedist) {
+        $vcRedistPkg = "Microsoft.VCRedist.2015+.$($inst.Arch)"
+        $block += @"
+
+    Dependencies:
+      PackageDependencies:
+        - PackageIdentifier: $vcRedistPkg
+"@
+    }
+    $installersYamlBlocks += $block
 }
 
 $installersJoined = $installersYamlBlocks -join "`n"
 
 $installerYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
@@ -338,9 +517,9 @@ Commands:
 Installers:
 $installersJoined
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.9.0
 "@
-Set-Content -Path $installerYamlPath -Value $installerYaml -Encoding UTF8
+[System.IO.File]::WriteAllText($installerYamlPath, ($installerYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
 Write-Host "  Created $versionYamlPath" -ForegroundColor Green
 Write-Host "  Created $localeYamlPath" -ForegroundColor Green
@@ -350,23 +529,29 @@ Write-Host "  Created $installerYamlPath" -ForegroundColor Green
 if (-not $SkipValidation) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "==> Validating manifests with 'winget validate'..." -ForegroundColor Cyan
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             & winget validate --manifest $targetManifestDir
-            Write-Host "==> Local WinGet manifest validation passed!" -ForegroundColor Green
-        } catch {
-            Write-Warning "WinGet validation reported warnings or errors: $($_.Exception.Message)"
+            $validateExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
+        if ($validateExit -ne 0) {
+            throw "WinGet manifest validation failed with exit code $validateExit."
+        }
+        Write-Host "==> Local WinGet manifest validation passed!" -ForegroundColor Green
     } else {
         Write-Host "==> 'winget' CLI is not found on PATH. Skipping local validation." -ForegroundColor Yellow
     }
 }
 
-# 7. Submit Pull Request to microsoft/winget-pkgs
+# 7. Submit or Update Pull Request to microsoft/winget-pkgs
 if ($Submit) {
     Write-Host "==> Initiating Pull Request submission to microsoft/winget-pkgs..." -ForegroundColor Cyan
 
     if (-not $Token) {
-        throw "A GitHub Personal Access Token (-Token or `$env:WINGET_TOKEN) is required to submit a PR to microsoft/winget-pkgs."
+        throw "A GitHub token (-Token, `$env:WINGET_TOKEN, `$env:GITHUB_TOKEN, or `gh auth token`) is required to submit a PR to microsoft/winget-pkgs."
     }
 
     $authHeaders = @{
@@ -378,10 +563,8 @@ if ($Submit) {
     # Step 7.1 Verify or fork microsoft/winget-pkgs under $ForkOwner
     Write-Host "==> Verifying fork at https://github.com/$ForkOwner/winget-pkgs..." -ForegroundColor Cyan
     $forkUrl = "https://api.github.com/repos/$ForkOwner/winget-pkgs"
-    $forkExists = $false
     try {
         $forkInfo = Invoke-RestMethod -Uri $forkUrl -Headers $authHeaders -Method Get
-        $forkExists = $true
         Write-Host "  Fork found at $ForkOwner/winget-pkgs (default branch: $($forkInfo.default_branch))" -ForegroundColor Green
     } catch {
         Write-Host "  Fork not found under $ForkOwner. Creating fork from microsoft/winget-pkgs..." -ForegroundColor Yellow
@@ -389,12 +572,11 @@ if ($Submit) {
         $forkBody = @{
             "organization" = $ForkOwner
         } | ConvertTo-Json
-        
+
         try {
-            $forkResult = Invoke-RestMethod -Uri $forkRequestUri -Headers $authHeaders -Method Post -Body $forkBody
-            Write-Host "  Fork initiated successfully under $ForkOwner! Please wait a moment for GitHub to complete the fork." -ForegroundColor Green
+            Invoke-RestMethod -Uri $forkRequestUri -Headers $authHeaders -Method Post -Body $forkBody | Out-Null
+            Write-Host "  Fork initiated successfully under $ForkOwner! Waiting 10s for GitHub..." -ForegroundColor Green
             Start-Sleep -Seconds 10
-            $forkExists = $true
         } catch {
             throw "Failed to create fork under $ForkOwner. Ensure your token has permission to fork into this organization: $($_.Exception.Message)"
         }
@@ -411,26 +593,40 @@ if ($Submit) {
         Write-Host "  Sync upstream note: $($_.Exception.Message)" -ForegroundColor Gray
     }
 
-    # Step 7.3 Get master ref SHA
-    $masterRef = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkOwner/winget-pkgs/git/ref/heads/master" -Headers $authHeaders -Method Get
-    $masterSha = $masterRef.object.sha
+    # Step 7.3 Resolve branch name and ensure branch exists
+    $resolvedBranchName = if ($BranchName) {
+        $BranchName
+    } elseif ($Cuda) {
+        "martini-cuda-$cleanVersion"
+    } else {
+        "martini-$cleanVersion"
+    }
 
-    # Step 7.4 Create branch: martini-$cleanVersion (or martini-cuda-$cleanVersion)
-    $branchName = if ($Cuda) { "martini-cuda-$cleanVersion" } else { "martini-$cleanVersion" }
-    Write-Host "==> Creating branch '$branchName' from master ($($masterSha.Substring(0,7)))..." -ForegroundColor Cyan
+    $branchExists = $false
     try {
+        $existingBranchRef = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkOwner/winget-pkgs/git/ref/heads/$resolvedBranchName" -Headers $authHeaders -Method Get
+        if ($existingBranchRef -and $existingBranchRef.object) {
+            $branchExists = $true
+            Write-Host "==> Using existing branch '$resolvedBranchName' ($($existingBranchRef.object.sha.Substring(0,7)))..." -ForegroundColor Cyan
+        }
+    } catch {
+        $branchExists = $false
+    }
+
+    if (-not $branchExists) {
+        $masterRef = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkOwner/winget-pkgs/git/ref/heads/master" -Headers $authHeaders -Method Get
+        $masterSha = $masterRef.object.sha
+        Write-Host "==> Creating branch '$resolvedBranchName' from master ($($masterSha.Substring(0,7)))..." -ForegroundColor Cyan
         $createBranchUri = "https://api.github.com/repos/$ForkOwner/winget-pkgs/git/refs"
         $branchBody = @{
-            "ref" = "refs/heads/$branchName"
+            "ref" = "refs/heads/$resolvedBranchName"
             "sha" = $masterSha
         } | ConvertTo-Json
         Invoke-RestMethod -Uri $createBranchUri -Headers $authHeaders -Method Post -Body $branchBody | Out-Null
-        Write-Host "  Branch '$branchName' created." -ForegroundColor Green
-    } catch {
-        Write-Host "  Branch '$branchName' already exists or notice: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "  Branch '$resolvedBranchName' created." -ForegroundColor Green
     }
 
-    # Step 7.5 Upload the 3 manifest files to the branch via GitHub Contents API
+    # Step 7.4 Upload the 3 manifest files to the branch via GitHub Contents API
     $filesToCommit = @(
         @{
             LocalPath = $versionYamlPath
@@ -448,23 +644,33 @@ if ($Submit) {
 
     foreach ($file in $filesToCommit) {
         $fileName = Split-Path $file.RepoPath -Leaf
-        Write-Host "  Committing $fileName to $ForkOwner/winget-pkgs ($branchName)..." -ForegroundColor Gray
         $rawBytes = [System.IO.File]::ReadAllBytes($file.LocalPath)
         $base64 = [Convert]::ToBase64String($rawBytes)
 
-        # Check if file exists in branch to get existing sha
+        # Check if file exists in branch to get existing sha and skip identical uploads
         $fileSha = $null
+        $existingBase64Normalized = $null
         try {
-            $existingFile = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkOwner/winget-pkgs/contents/$($file.RepoPath)?ref=$branchName" -Headers $authHeaders -Method Get
+            $existingFile = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkOwner/winget-pkgs/contents/$($file.RepoPath)?ref=$resolvedBranchName" -Headers $authHeaders -Method Get
             $fileSha = $existingFile.sha
+            if ($existingFile.content) {
+                $existingBase64Normalized = ($existingFile.content -replace '\s', '')
+            }
         } catch {
             # File doesn't exist yet, normal
         }
 
+        if ($existingBase64Normalized -and ($existingBase64Normalized -eq $base64)) {
+            Write-Host "  $fileName is already up-to-date on $ForkOwner/winget-pkgs ($resolvedBranchName)." -ForegroundColor Gray
+            continue
+        }
+
+        Write-Host "  Committing $fileName to $ForkOwner/winget-pkgs ($resolvedBranchName)..." -ForegroundColor Gray
+        $commitVerb = if ($fileSha) { "Update" } else { "Add" }
         $commitBody = @{
-            "message" = "Add $PackageIdentifier version $cleanVersion ($fileName)"
+            "message" = "$commitVerb $PackageIdentifier version $cleanVersion ($fileName)"
             "content" = $base64
-            "branch" = $branchName
+            "branch" = $resolvedBranchName
         }
         if ($fileSha) {
             $commitBody["sha"] = $fileSha
@@ -474,11 +680,40 @@ if ($Submit) {
         Invoke-RestMethod -Uri $putUri -Headers $authHeaders -Method Put -Body ($commitBody | ConvertTo-Json) | Out-Null
     }
 
-    # Step 7.6 Create Pull Request against microsoft/winget-pkgs
-    Write-Host "==> Submitting Pull Request to microsoft/winget-pkgs..." -ForegroundColor Cyan
-    $prUri = "https://api.github.com/repos/microsoft/winget-pkgs/pulls"
-    $prTitle = "New package: $PackageIdentifier version $cleanVersion"
-    $prBodyText = @"
+    # Step 7.5 Check if an open PR already exists on microsoft/winget-pkgs for $ForkOwner:$resolvedBranchName
+    Write-Host "==> Checking existing Pull Requests on microsoft/winget-pkgs for $ForkOwner`:$resolvedBranchName..." -ForegroundColor Cyan
+    $existingPrUri = "https://api.github.com/repos/microsoft/winget-pkgs/pulls?head=$ForkOwner`:$resolvedBranchName&state=open"
+    $existingPrs = @(Invoke-RestMethod -Uri $existingPrUri -Headers $authHeaders -Method Get)
+
+    if ($existingPrs.Count -gt 0) {
+        $prObj = $existingPrs[0]
+        Write-Host "==========================================================" -ForegroundColor Green
+        Write-Host " SUCCESS! Updated existing Pull Request #$($prObj.number):" -ForegroundColor Green
+        Write-Host " URL: $($prObj.html_url)" -ForegroundColor Yellow
+        Write-Host "==========================================================" -ForegroundColor Green
+
+        if ($OpenPR) {
+            Start-Process $prObj.html_url
+        }
+    } else {
+        # Determine dynamic PR title (New package vs New version)
+        if ($PrTitle) {
+            $resolvedPrTitle = $PrTitle
+        } else {
+            $packageExistsUpstream = $false
+            try {
+                Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/$firstChar/$idPath`?ref=master" -Headers $authHeaders -Method Get | Out-Null
+                $packageExistsUpstream = $true
+            } catch {
+                $packageExistsUpstream = $false
+            }
+            $prefix = if ($packageExistsUpstream) { "New version" } else { "New package" }
+            $resolvedPrTitle = "$prefix`: $PackageIdentifier version $cleanVersion"
+        }
+
+        Write-Host "==> Submitting Pull Request to microsoft/winget-pkgs ($resolvedPrTitle)..." -ForegroundColor Cyan
+        $prUri = "https://api.github.com/repos/microsoft/winget-pkgs/pulls"
+        $prBodyText = @"
 ## Pull Request for $PackageIdentifier
 
 - **Package Identifier:** $PackageIdentifier
@@ -487,17 +722,16 @@ if ($Submit) {
 - **Description:** $shortDesc
 - **Repository:** https://github.com/$Repo
 
-Manifests generated and validated via Martini automation pipeline.
+Manifests generated, PE-verified, and validated via Martini automation pipeline.
 "@
 
-    $prPayload = @{
-        "title" = $prTitle
-        "head" = "$ForkOwner`:$branchName"
-        "base" = "master"
-        "body" = $prBodyText
-    } | ConvertTo-Json
+        $prPayload = @{
+            "title" = $resolvedPrTitle
+            "head" = "$ForkOwner`:$resolvedBranchName"
+            "base" = "master"
+            "body" = $prBodyText
+        } | ConvertTo-Json
 
-    try {
         $prResult = Invoke-RestMethod -Uri $prUri -Headers $authHeaders -Method Post -Body $prPayload
         Write-Host "==========================================================" -ForegroundColor Green
         Write-Host " SUCCESS! Pull Request submitted to microsoft/winget-pkgs:" -ForegroundColor Green
@@ -506,13 +740,6 @@ Manifests generated and validated via Martini automation pipeline.
 
         if ($OpenPR) {
             Start-Process $prResult.html_url
-        }
-    } catch {
-        Write-Warning "Pull Request submission failed or already exists: $($_.Exception.Message)"
-        Write-Host "You can manually open a Pull Request at:" -ForegroundColor Cyan
-        Write-Host "https://github.com/microsoft/winget-pkgs/compare/master...$ForkOwner`:$branchName" -ForegroundColor Yellow
-        if ($OpenPR) {
-            Start-Process "https://github.com/microsoft/winget-pkgs/compare/master...$ForkOwner`:$branchName"
         }
     }
 } else {
@@ -523,7 +750,7 @@ Manifests generated and validated via Martini automation pipeline.
     $cudaFlagHint = if ($Cuda) { " -Cuda" } else { "" }
     Write-Host "Next steps:" -ForegroundColor Cyan
     Write-Host "  1. To automatically submit a PR to microsoft/winget-pkgs from https://github.com/$ForkOwner/winget-pkgs:" -ForegroundColor Gray
-    Write-Host "     .\publish-winget.ps1$cudaFlagHint -Submit -Token <GitHub_PAT>" -ForegroundColor White
+    Write-Host "     .\publish-winget.ps1 -Version $cleanVersion$cudaFlagHint -Submit" -ForegroundColor White
     Write-Host "  2. Or test and submit using wingetcreate if preferred:" -ForegroundColor Gray
     Write-Host "     wingetcreate submit $($targetManifestDir -replace '/', '\')" -ForegroundColor White
     Write-Host ""

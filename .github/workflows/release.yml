@@ -64,6 +64,7 @@ jobs:
             os: windows-latest
             suffix: i386-windows
             features: ''
+            no_default_features: true
           - target: aarch64-pc-windows-msvc
             os: windows-latest
             suffix: aarch64-windows
@@ -89,9 +90,69 @@ jobs:
           bin: martini
           target: ${{ matrix.target }}
           features: ${{ matrix.features || '' }}
+          no-default-features: ${{ matrix.no_default_features || false }}
           archive: martini-$tag-${{ matrix.suffix }}
           include: README.md,LICENSE
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify Windows Portable Binary (Static CRT & Startup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exePath = "target/${{ matrix.target }}/release/martini.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Expected binary not found at $exePath"
+            exit 1
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          $importRvaOffset = if ($magic -eq 0x20B) { $peOffset + 24 + 120 } else { $peOffset + 24 + 104 }
+          $importRva = [BitConverter]::ToUInt32($bytes, $importRvaOffset)
+          $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+          $optHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+          $secTable = $peOffset + 24 + $optHeaderSize
+          function RvaToOffset($rva) {
+            for ($i = 0; $i -lt $numSections; $i++) {
+              $s = $secTable + ($i * 40)
+              $vsize = [BitConverter]::ToUInt32($bytes, $s + 8)
+              $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+              $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+              $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+              $span = [Math]::Max($vsize, $rawSize)
+              if ($rva -ge $va -and $rva -lt ($va + $span)) { return $rawPtr + ($rva - $va) }
+            }
+            return 0
+          }
+          $impOff = RvaToOffset $importRva
+          $dlls = @()
+          while ($impOff -gt 0) {
+            $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
+            if ($nameRva -eq 0) { break }
+            $nameOff = RvaToOffset $nameRva
+            $end = $nameOff
+            while ($bytes[$end] -ne 0) { $end++ }
+            $dlls += [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff).ToLowerInvariant()
+            $impOff += 20
+          }
+          Write-Host "Imported DLLs: $($dlls -join ', ')"
+          $bad = $dlls | Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win-crt-|pdfium|cudart|cublas)' }
+          if ($bad) {
+            Write-Error "Forbidden dynamic runtime/external DLL imports detected: $($bad -join ', ')"
+            exit 1
+          }
+          if ('${{ matrix.target }}' -in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            & $exePath | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "martini.exe (no args) exited with code $LASTEXITCODE"
+              exit 1
+            }
+            & $exePath --version
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "martini.exe --version exited with code $LASTEXITCODE"
+              exit 1
+            }
+          }
 
   upload-cuda-assets:
     name: Build & Upload CUDA (${{ matrix.target }})
@@ -145,6 +206,65 @@ jobs:
           archive: martini-$tag-${{ matrix.suffix }}
           include: README.md,LICENSE
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify Windows Portable Binary (Static CRT & Startup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exePath = "target/${{ matrix.target }}/release/martini.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Expected binary not found at $exePath"
+            exit 1
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          $importRvaOffset = if ($magic -eq 0x20B) { $peOffset + 24 + 120 } else { $peOffset + 24 + 104 }
+          $importRva = [BitConverter]::ToUInt32($bytes, $importRvaOffset)
+          $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+          $optHeaderSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+          $secTable = $peOffset + 24 + $optHeaderSize
+          function RvaToOffset($rva) {
+            for ($i = 0; $i -lt $numSections; $i++) {
+              $s = $secTable + ($i * 40)
+              $vsize = [BitConverter]::ToUInt32($bytes, $s + 8)
+              $va = [BitConverter]::ToUInt32($bytes, $s + 12)
+              $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+              $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+              $span = [Math]::Max($vsize, $rawSize)
+              if ($rva -ge $va -and $rva -lt ($va + $span)) { return $rawPtr + ($rva - $va) }
+            }
+            return 0
+          }
+          $impOff = RvaToOffset $importRva
+          $dlls = @()
+          while ($impOff -gt 0) {
+            $nameRva = [BitConverter]::ToUInt32($bytes, $impOff + 12)
+            if ($nameRva -eq 0) { break }
+            $nameOff = RvaToOffset $nameRva
+            $end = $nameOff
+            while ($bytes[$end] -ne 0) { $end++ }
+            $dlls += [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff).ToLowerInvariant()
+            $impOff += 20
+          }
+          Write-Host "Imported DLLs: $($dlls -join ', ')"
+          $bad = $dlls | Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win-crt-|pdfium|cudart|cublas)' }
+          if ($bad) {
+            Write-Error "Forbidden dynamic runtime/external DLL imports detected: $($bad -join ', ')"
+            exit 1
+          }
+          if ('${{ matrix.target }}' -in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            & $exePath | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "martini.exe (no args) exited with code $LASTEXITCODE"
+              exit 1
+            }
+            & $exePath --version
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "martini.exe --version exited with code $LASTEXITCODE"
+              exit 1
+            }
+          }
 
   package-linux:
     name: Package Linux (.deb & .rpm) & Installers
@@ -299,6 +419,8 @@ jobs:
     steps:
       - name: Publish to WinGet
         if: env.WINGET_TOKEN != ''
+        # Prevent workflow failure if triggered before the initial LycheeMartini.Martini registration PR is merged
+        continue-on-error: true
         uses: vedantmgoyal2009/winget-releaser@v2
         with:
           identifier: LycheeMartini.Martini
