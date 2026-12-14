@@ -413,20 +413,20 @@ if ($installersList.Count -eq 0) {
     })
 }
 
-# 5. Generate Manifest Files (Schema 1.9.0, UTF-8 without BOM)
-Write-Host "==> Generating WinGet YAML manifests (1.9.0) in $targetManifestDir..." -ForegroundColor Cyan
+# 5. Generate Manifest Files (Schema 1.28.0, UTF-8 without BOM)
+Write-Host "==> Generating WinGet YAML manifests (1.28.0) in $targetManifestDir..." -ForegroundColor Cyan
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # 5.1 Version Manifest
 $versionYamlPath = Join-Path $targetManifestDir "$PackageIdentifier.yaml"
 $versionYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.version.1.9.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@
 [System.IO.File]::WriteAllText($versionYamlPath, ($versionYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
@@ -453,7 +453,7 @@ $extraTags = if ($Cuda) {
 
 $localeYamlPath = Join-Path $targetManifestDir "$PackageIdentifier.locale.en-US.yaml"
 $localeYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
@@ -475,7 +475,7 @@ Tags:
   - pdf
   - markdown$extraTags
 ManifestType: defaultLocale
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@
 [System.IO.File]::WriteAllText($localeYamlPath, ($localeYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
@@ -506,7 +506,7 @@ foreach ($inst in $installersList) {
 $installersJoined = $installersYamlBlocks -join "`n"
 
 $installerYaml = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: $PackageIdentifier
 PackageVersion: $cleanVersion
@@ -517,7 +517,7 @@ Commands:
 Installers:
 $installersJoined
 ManifestType: installer
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@
 [System.IO.File]::WriteAllText($installerYamlPath, ($installerYaml -replace "`r`n", "`n") + "`n", $utf8NoBom)
 
