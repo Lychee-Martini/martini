@@ -29,6 +29,7 @@ where
                     | "preset"
                     | "watch"
                     | "erase"
+                    | "awake"
                     | "help"
                     | "--help"
                     | "-h"
@@ -100,6 +101,18 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
     if let Some(p_name) = args.command.preset_name() {
         martini::Preset::load(p_name)?.apply_to(&mut args.command);
     }
+
+    let _keep_awake_guard = if args.keep_awake && !matches!(args.command, Commands::Awake(_)) {
+        match martini::AwakeGuard::acquire() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                tracing::warn!("Could not enable --keep-awake: {}. Continuing anyway.", err);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     match args.command {
         Commands::ListFormats => {
@@ -626,6 +639,9 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
             martini::erase::run_erase(&erase_args)?;
             Ok(0)
         }
+        Commands::Awake(awake_args) => {
+            martini::awake::run_awake(&awake_args, args.quiet, args.json)
+        }
     }
 }
 
@@ -705,6 +721,14 @@ mod tests {
             strs,
             vec!["martini", "erase", "test.png", "--target", "dog"]
         );
+    }
+
+    #[test]
+    fn test_normalize_args_awake() {
+        let args = vec!["martini", "awake", "--duration", "10m"];
+        let normalized = normalize_args(args);
+        let strs: Vec<_> = normalized.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(strs, vec!["martini", "awake", "--duration", "10m"]);
     }
 
     #[test]
