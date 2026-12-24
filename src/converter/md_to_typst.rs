@@ -68,7 +68,8 @@ pub fn translate_md_to_typst(markdown: &str, options: &ConvertOptions) -> String
     parser_options.insert(Options::ENABLE_MATH);
     parser_options.insert(Options::ENABLE_FOOTNOTES);
 
-    let parser = Parser::new_ext(markdown, parser_options);
+    let preprocessed = preprocess_currency_dollars(markdown);
+    let parser = Parser::new_ext(&preprocessed, parser_options);
 
     let mut in_code_block = false;
     let mut code_lang = String::new();
@@ -540,6 +541,23 @@ pub fn latex_to_typst_math(latex: &str) -> String {
         }
     }
 
+    // 3b. Translate \text{...} -> "..."
+    while let Some(text_pos) = s.find("\\text") {
+        let rest = &s[text_pos + 5..];
+        if let Some((body, end_pos)) = extract_braced_arg(rest) {
+            let escaped = body.replace('"', "\\\"");
+            let replacement = format!("\"{}\"", escaped);
+            s = format!(
+                "{}{}{}",
+                &s[..text_pos],
+                replacement,
+                &s[text_pos + 5 + end_pos..]
+            );
+        } else {
+            break;
+        }
+    }
+
     // 4. Translate \sum, \prod, \int
     s = s
         .replace("\\sum", "sum")
@@ -707,6 +725,222 @@ fn replace_sub_super_braces(s: &str) -> String {
     out
 }
 
+/// Escapes currency `$` signs so `pulldown_cmark` (`ENABLE_MATH`) does not pair them as inline math.
+/// Follows Pandoc `tex_math_dollars`: an opening `$` cannot be followed by whitespace, and a closing `$`
+/// cannot be preceded by whitespace or followed by an ASCII digit.
+fn preprocess_currency_dollars(markdown: &str) -> String {
+    let bytes = markdown.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+
+    while i < len {
+        if at_line_start {
+            let mut k = i;
+            while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if let Some((f_char, f_len)) = fence {
+                let mut run = 0;
+                while k + run < len && bytes[k + run] == f_char {
+                    run += 1;
+                }
+                if run >= f_len {
+                    let mut m = k + run;
+                    while m < len && (bytes[m] == b' ' || bytes[m] == b'\t') {
+                        m += 1;
+                    }
+                    if m == len || bytes[m] == b'\n' || bytes[m] == b'\r' {
+                        fence = None;
+                    }
+                }
+            } else if k < len && (bytes[k] == b'`' || bytes[k] == b'~') {
+                let f_char = bytes[k];
+                let mut run = 0;
+                while k + run < len && bytes[k + run] == f_char {
+                    run += 1;
+                }
+                if run >= 3 {
+                    fence = Some((f_char, run));
+                }
+            }
+        }
+
+        if fence.is_some() {
+            let ch = markdown[i..].chars().next().unwrap();
+            out.push(ch);
+            at_line_start = ch == '\n';
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Inline code span: `...`
+        if bytes[i] == b'`' {
+            let mut tick_count = 0;
+            while i + tick_count < len && bytes[i + tick_count] == b'`' {
+                tick_count += 1;
+            }
+            let mut j = i + tick_count;
+            let mut found_end = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let mut run = 0;
+                    while j + run < len && bytes[j + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == tick_count {
+                        found_end = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    let ch = markdown[j..].chars().next().unwrap();
+                    j += ch.len_utf8();
+                }
+            }
+            let end = found_end.unwrap_or(i + tick_count);
+            out.push_str(&markdown[i..end]);
+            at_line_start = markdown[i..end].ends_with('\n');
+            i = end;
+            continue;
+        }
+
+        // Escaped character: keep verbatim (avoids double-escaping \$)
+        if bytes[i] == b'\\' {
+            out.push('\\');
+            i += 1;
+            if i < len {
+                let ch = markdown[i..].chars().next().unwrap();
+                out.push(ch);
+                at_line_start = ch == '\n';
+                i += ch.len_utf8();
+            } else {
+                at_line_start = false;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'$' {
+            // Display math: $$...$$
+            if i + 1 < len && bytes[i + 1] == b'$' {
+                let mut j = i + 2;
+                let mut found_end = None;
+                while j < len {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                        if j < len {
+                            j += markdown[j..].chars().next().unwrap().len_utf8();
+                        }
+                    } else if j + 1 < len && bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        found_end = Some(j + 2);
+                        break;
+                    } else {
+                        j += markdown[j..].chars().next().unwrap().len_utf8();
+                    }
+                }
+                let end = found_end.unwrap_or(i + 2);
+                out.push_str(&markdown[i..end]);
+                at_line_start = markdown[i..end].ends_with('\n');
+                i = end;
+                continue;
+            }
+
+            // Single '$': check if it can open valid inline math
+            let followed_by_ws =
+                i + 1 >= len || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r');
+            if followed_by_ws {
+                out.push_str("\\$");
+                i += 1;
+                at_line_start = false;
+                continue;
+            }
+
+            let mut j = i + 1;
+            let mut valid_close = None;
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                    if j < len {
+                        j += markdown[j..].chars().next().unwrap().len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    let mut tick_count = 0;
+                    while j + tick_count < len && bytes[j + tick_count] == b'`' {
+                        tick_count += 1;
+                    }
+                    let mut k = j + tick_count;
+                    let mut closed = false;
+                    while k < len {
+                        if bytes[k] == b'`' {
+                            let mut run = 0;
+                            while k + run < len && bytes[k + run] == b'`' {
+                                run += 1;
+                            }
+                            if run == tick_count {
+                                j = k + run;
+                                closed = true;
+                                break;
+                            }
+                            k += run;
+                        } else {
+                            k += markdown[k..].chars().next().unwrap().len_utf8();
+                        }
+                    }
+                    if !closed {
+                        j += tick_count;
+                    }
+                    continue;
+                }
+                if bytes[j] == b'\n' {
+                    let mut k = j + 1;
+                    if k < len && bytes[k] == b'\r' {
+                        k += 1;
+                    }
+                    if k < len && bytes[k] == b'\n' {
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'$' {
+                    if j + 1 < len && bytes[j + 1] == b'$' {
+                        break;
+                    }
+                    let prev_is_ws = matches!(bytes[j - 1], b' ' | b'\t' | b'\n' | b'\r');
+                    let next_is_digit = j + 1 < len && bytes[j + 1].is_ascii_digit();
+                    if !prev_is_ws && !next_is_digit {
+                        valid_close = Some(j);
+                    }
+                    break;
+                }
+                j += markdown[j..].chars().next().unwrap().len_utf8();
+            }
+
+            if let Some(close_idx) = valid_close {
+                out.push_str(&markdown[i..=close_idx]);
+                at_line_start = false;
+                i = close_idx + 1;
+            } else {
+                out.push_str("\\$");
+                at_line_start = false;
+                i += 1;
+            }
+            continue;
+        }
+
+        let ch = markdown[i..].chars().next().unwrap();
+        out.push(ch);
+        at_line_start = ch == '\n';
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn quote_multichar_identifiers(s: &str) -> String {
     const BUILTINS: &[&str] = &[
         "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh",
@@ -725,7 +959,7 @@ fn quote_multichar_identifiers(s: &str) -> String {
     let mut in_quote = false;
     let flush_word = |out: &mut String, word: &mut String, quoted: bool| {
         if !word.is_empty() {
-            if !quoted && word.len() > 1 && !BUILTINS.contains(&word.as_str()) {
+            if !quoted && word.chars().count() > 1 && !BUILTINS.contains(&word.as_str()) {
                 out.push('"');
                 out.push_str(word);
                 out.push('"');
@@ -743,7 +977,7 @@ fn quote_multichar_identifiers(s: &str) -> String {
             out.push(c);
         } else if in_quote {
             out.push(c);
-        } else if c.is_ascii_alphabetic() {
+        } else if c.is_alphabetic() {
             current_word.push(c);
         } else {
             flush_word(&mut out, &mut current_word, false);
@@ -786,5 +1020,33 @@ mod tests {
         assert!(typst_math.contains("sum_(t=1)^(n)"));
         assert!(typst_math.contains("\"FCF\"_t"));
         assert!(typst_math.contains("\"WACC\""));
+    }
+
+    #[test]
+    fn test_currency_dollars_not_parsed_as_math() {
+        let md = "原价 $1,279.89/月，补贴后实付 **$0/月**。2027 年原价微涨 9.2% 至 $1,397.03/月。\n\nPrice is $100 and formula is $x + y = z$.";
+        let typst = translate_md_to_typst(md, &ConvertOptions::default());
+        assert!(typst.contains("\\$1,279.89/月"));
+        assert!(typst.contains("*\\$0/月*"));
+        assert!(typst.contains("\\$1,397.03/月"));
+        assert!(typst.contains("\\$100"));
+        assert!(typst.contains("$x + y = z$"));
+
+        let pdf = compile_typst_to_pdf(&typst, Path::new(".")).expect("Typst should compile");
+        assert!(!pdf.is_empty());
+    }
+
+    #[test]
+    fn test_latex_to_typst_math_unicode_and_text() {
+        let latex = r"总价 = 单价 \times 数量 + \text{补贴后实付}";
+        let typst_math = latex_to_typst_math(latex);
+        assert!(typst_math.contains("\"总价\""));
+        assert!(typst_math.contains("\"单价\""));
+        assert!(typst_math.contains("\"数量\""));
+        assert!(typst_math.contains("\"补贴后实付\""));
+
+        let typst = translate_md_to_typst(&format!("$${}$$", latex), &ConvertOptions::default());
+        let pdf = compile_typst_to_pdf(&typst, Path::new(".")).expect("Typst should compile");
+        assert!(!pdf.is_empty());
     }
 }
