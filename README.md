@@ -14,6 +14,7 @@ A modern, extensible, and high-performance CLI format converter written in Rust.
 - ✨ **Smart Object & Watermark Erasure (`martini erase`)**: Erase unwanted objects, text, watermarks, or persons from images using natural language prompts (`--target text`) or custom binary masks. Runs entirely locally and offline on CPU with adaptive edge dilation and feathering.
 - ⚙️ **Conversion Presets System**: Store and reuse conversion preferences in `martini-presets.toml` or user global configuration. Inspect available presets with `martini preset list` and `martini preset show <name>`.
 - 👁️ **Directory Watching Daemon (`martini watch`)**: Automated headless inbox/outbox file monitoring daemon with settle debouncing, anti-loop output protection, backlog initial scanning, and customizable original file lifecycle (`keep`, `delete`, `move_originals`).
+- ☕ **Keep System Awake (`martini awake` & `--keep-awake`)**: Prevent idle system sleep while still allowing the display to turn off—zero extra dependencies across Windows (`SetThreadExecutionState`), macOS (`caffeinate -i`), and Linux (`systemd-inhibit --what=idle`). Supports indefinite mode, `--duration` timers, wrapping arbitrary commands (`-- <cmd>`), and a global `--keep-awake` flag for long-running conversions or watchers.
 - 🏎️ **Concurrently Optimized Batch Processing**: Process a single file or a whole directory concurrently using a `rayon` thread pool. Includes customizable worker threads and directory recursion (`-r`).
 - 📝 **Markdown to PDF & Word (DOCX)**:
   - **Pure Rust Markdown to PDF**: Powered by an embedded `typst` typesetting engine with zero external dependencies. Supports auto-detection of CJK system fonts (Microsoft YaHei, PingFang SC, Noto Sans CJK), customizable themes (`github`, `academic`, `modern`, `minimal`), paper sizes (A4, Letter, A3, A5), margins, headers/footers, page numbers, automatic table of contents (`--toc`), syntax-highlighted code blocks, GFM tables, and LaTeX math formulas.
@@ -218,6 +219,7 @@ martini convert -i deck.pdf -o deck.pptx --overwrite
 ```
 
 **Key Capabilities:**
+
 - **Editable Textboxes**: Fragmented PDF text items are clustered into semantic paragraphs with natural reflow, font styles (bold/italic/CJK fallbacks), and vertical text orientation (90° / 270°).
 - **Native Live Charts**: Bar, column, and line charts are reconstructed as native DrawingML charts with an embedded Excel workbook (`Microsoft_Excel_Worksheet.xlsx`). Editing numbers in PowerPoint or WPS dynamically updates the chart graphics.
 - **Native Tables**: Ruled lines and cell contents are transformed into PowerPoint tables (`a:tbl`) rather than loose shapes.
@@ -412,6 +414,30 @@ martini erase photo.jpg -t text --json
 ```
 
 All inpainting runs locally and offline on CPU with zero cloud API dependencies, complete privacy, and memory consumption under 2 GB.
+
+### 15. Keep System Awake (`martini awake` & `--keep-awake`)
+
+Prevent your computer from entering idle sleep while still allowing the monitor/display to turn off according to your OS power settings. Works cross-platform with zero extra dependencies (`SetThreadExecutionState` on Windows, `/usr/bin/caffeinate -i` on macOS, `systemd-inhibit --what=idle` on Linux) and automatically restores the default power policy on exit or `Ctrl+C`.
+
+```bash
+# Keep the system awake indefinitely until Ctrl+C (display may still turn off)
+martini awake
+
+# Keep awake for a fixed duration (supports h/m/s combinations)
+martini awake --duration 1h30m
+
+# Wrap any external command and keep awake until it exits (propagates exit code; mutually exclusive with --duration)
+martini awake -- cargo build --release
+
+# Output structured JSON summary or suppress output
+martini awake --duration 30m --json
+martini awake --duration 30m --quiet
+
+# Enable keep-awake during any long-running martini command via the global --keep-awake flag
+martini convert -i ./large_dataset -o ./out --to webp --keep-awake
+martini watch -i ./inbox -o ./outbox --to webp --keep-awake
+martini erase photo.jpg -t watermark --keep-awake
+```
 
 ---
 
