@@ -1,9 +1,148 @@
 use crate::converter::typst_engine::compile_typst_to_pdf;
-use crate::converter::{ConversionResult, ConvertOptions, Format, OutputFileMetadata};
+use crate::converter::{
+    ConversionResult, ConvertOptions, Format, OutputFileMetadata, PageOrientation,
+    parse_orientation,
+};
 use crate::error::MartiniError;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::Deserialize;
 use std::fs;
 use std::path::Path;
+
+#[derive(Debug, Default, Deserialize)]
+struct FrontmatterPdfOptions {
+    orientation: Option<String>,
+    #[serde(alias = "paper-size")]
+    paper_size: Option<String>,
+    theme: Option<String>,
+    margin: Option<String>,
+    #[serde(alias = "font-family")]
+    font_family: Option<String>,
+    header: Option<String>,
+    footer: Option<String>,
+    toc: Option<bool>,
+    #[serde(alias = "no-page-numbers")]
+    no_page_numbers: Option<bool>,
+}
+
+struct ResolvedPdfOptions<'a> {
+    orientation: PageOrientation,
+    paper_size: Option<&'a str>,
+    theme: Option<&'a str>,
+    margin: Option<&'a str>,
+    font_family: Option<&'a str>,
+    header: Option<&'a str>,
+    footer: Option<&'a str>,
+    no_page_numbers: bool,
+    toc: bool,
+}
+
+fn strip_frontmatter_line_end(line: &str) -> &str {
+    line.strip_suffix('\r')
+        .unwrap_or(line)
+        .trim_end_matches([' ', '\t'])
+}
+
+/// Extracts and strips an optional leading YAML frontmatter block (`---\n...\n---`)
+/// from a Markdown document. Leading horizontal rules (`---`) that do not form a valid
+/// YAML mapping block are preserved as normal Markdown content.
+fn extract_yaml_frontmatter(markdown: &str) -> Result<(FrontmatterPdfOptions, &str), MartiniError> {
+    let trimmed_bom = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let Some(first_nl) = trimmed_bom.find('\n') else {
+        return Ok((FrontmatterPdfOptions::default(), markdown));
+    };
+    let first_line = strip_frontmatter_line_end(&trimmed_bom[..first_nl]);
+    if first_line != "---" {
+        return Ok((FrontmatterPdfOptions::default(), markdown));
+    }
+
+    let rest = &trimmed_bom[first_nl + 1..];
+    let mut offset = 0usize;
+    let mut close_range: Option<(usize, usize)> = None;
+
+    for segment in rest.split_inclusive('\n') {
+        let line_no_nl = segment.strip_suffix('\n').unwrap_or(segment);
+        let cleaned = strip_frontmatter_line_end(line_no_nl);
+        if cleaned == "---" || cleaned == "..." {
+            close_range = Some((offset, offset + segment.len()));
+            break;
+        }
+        offset += segment.len();
+    }
+
+    let Some((yaml_end, body_start)) = close_range else {
+        return Ok((FrontmatterPdfOptions::default(), markdown));
+    };
+
+    let yaml_block = &rest[..yaml_end];
+    let body = &rest[body_start..];
+
+    if yaml_block.trim().is_empty() {
+        return Ok((FrontmatterPdfOptions::default(), body));
+    }
+
+    let parsed_value: serde_yaml::Value = match serde_yaml::from_str(yaml_block) {
+        Ok(val) => val,
+        Err(_) => return Ok((FrontmatterPdfOptions::default(), markdown)),
+    };
+
+    if !matches!(parsed_value, serde_yaml::Value::Mapping(_)) {
+        return Ok((FrontmatterPdfOptions::default(), markdown));
+    }
+
+    let fm_opts: FrontmatterPdfOptions =
+        serde_yaml::from_value(parsed_value).map_err(|e| MartiniError::InvalidInputData {
+            reason: format!("Invalid YAML frontmatter PDF option: {}", e),
+        })?;
+
+    Ok((fm_opts, body))
+}
+
+fn resolve_pdf_options<'a>(
+    options: &'a ConvertOptions,
+    fm: &'a FrontmatterPdfOptions,
+) -> Result<ResolvedPdfOptions<'a>, MartiniError> {
+    if let Some(ref ori) = options.orientation {
+        parse_orientation(ori)?;
+    }
+    if let Some(ref ori) = fm.orientation {
+        parse_orientation(ori)?;
+    }
+    if let Some(ref ori) = options.preset_pdf_defaults.orientation {
+        parse_orientation(ori)?;
+    }
+
+    let orientation_str = options
+        .orientation
+        .as_deref()
+        .or(fm.orientation.as_deref())
+        .or(options.preset_pdf_defaults.orientation.as_deref());
+
+    let orientation = match orientation_str {
+        Some(val) => parse_orientation(val)?,
+        None => PageOrientation::Portrait,
+    };
+
+    Ok(ResolvedPdfOptions {
+        orientation,
+        paper_size: options
+            .paper_size
+            .as_deref()
+            .or(fm.paper_size.as_deref())
+            .or(options.preset_pdf_defaults.paper_size.as_deref()),
+        theme: options
+            .theme
+            .as_deref()
+            .or(fm.theme.as_deref())
+            .or(options.preset_pdf_defaults.theme.as_deref()),
+        margin: options.margin.as_deref().or(fm.margin.as_deref()),
+        font_family: options.font_family.as_deref().or(fm.font_family.as_deref()),
+        header: options.header.as_deref().or(fm.header.as_deref()),
+        footer: options.footer.as_deref().or(fm.footer.as_deref()),
+        no_page_numbers: options.no_page_numbers || fm.no_page_numbers.unwrap_or(false),
+        toc: options.toc || fm.toc.unwrap_or(false),
+    })
+}
 
 pub fn convert_markdown_to_pdf(
     input_data: &[u8],
@@ -19,7 +158,7 @@ pub fn convert_markdown_to_pdf(
         .parent()
         .unwrap_or_else(|| Path::new("."));
 
-    let typst_markup = translate_md_to_typst(markdown_str, options);
+    let typst_markup = translate_md_to_typst_checked(markdown_str, options)?;
     let pdf_bytes = compile_typst_to_pdf(&typst_markup, base_dir)?;
 
     if let Some(parent) = options
@@ -50,13 +189,23 @@ pub fn convert_markdown_to_pdf(
 }
 
 pub fn translate_md_to_typst(markdown: &str, options: &ConvertOptions) -> String {
+    translate_md_to_typst_checked(markdown, options).expect("Invalid Markdown PDF options")
+}
+
+pub fn translate_md_to_typst_checked(
+    markdown: &str,
+    options: &ConvertOptions,
+) -> Result<String, MartiniError> {
+    let (frontmatter, body) = extract_yaml_frontmatter(markdown)?;
+    let resolved = resolve_pdf_options(options, &frontmatter)?;
+
     let mut typst = String::new();
 
     // 1. Setup Document Header & Styling
-    typst.push_str(&generate_document_preamble(options));
+    typst.push_str(&generate_document_preamble(&resolved));
 
     // 2. Insert TOC if requested
-    if options.toc {
+    if resolved.toc {
         typst.push_str("#outline(indent: auto)\n#v(1.5em)\n");
     }
 
@@ -68,7 +217,7 @@ pub fn translate_md_to_typst(markdown: &str, options: &ConvertOptions) -> String
     parser_options.insert(Options::ENABLE_MATH);
     parser_options.insert(Options::ENABLE_FOOTNOTES);
 
-    let preprocessed = preprocess_currency_dollars(markdown);
+    let preprocessed = preprocess_currency_dollars(body);
     let parser = Parser::new_ext(&preprocessed, parser_options);
 
     let mut in_code_block = false;
@@ -315,30 +464,24 @@ pub fn translate_md_to_typst(markdown: &str, options: &ConvertOptions) -> String
         }
     }
 
-    typst
+    Ok(typst)
 }
 
-fn generate_document_preamble(options: &ConvertOptions) -> String {
+fn generate_document_preamble(options: &ResolvedPdfOptions<'_>) -> String {
     let mut preamble = String::new();
 
     // Paper size
-    let paper = match options
-        .paper_size
-        .as_deref()
-        .unwrap_or("a4")
-        .to_lowercase()
-        .as_str()
-    {
+    let paper = match options.paper_size.unwrap_or("a4").to_lowercase().as_str() {
         "letter" | "us-letter" => "us-letter",
         "a3" => "a3",
         "a5" => "a5",
         _ => "a4",
     };
 
-    let margin = options.margin.as_deref().unwrap_or("20mm");
+    let margin = options.margin.unwrap_or("20mm");
 
     // Fonts setup
-    let font_list = if let Some(ref custom_font) = options.font_family {
+    let font_list = if let Some(custom_font) = options.font_family {
         format!(
             "(\"{}\", \"Microsoft YaHei\", \"PingFang SC\", \"Noto Sans CJK SC\", \"SimSun\", \"Arial\")",
             custom_font
@@ -348,7 +491,7 @@ fn generate_document_preamble(options: &ConvertOptions) -> String {
     };
 
     // Header and Footer setup
-    let header_expr = if let Some(ref h) = options.header {
+    let header_expr = if let Some(h) = options.header {
         format!(
             "align(right)[#text(size: 8.5pt, fill: luma(120))[{}]]",
             escape_typst_content(h)
@@ -358,7 +501,7 @@ fn generate_document_preamble(options: &ConvertOptions) -> String {
     };
 
     let footer_expr = if options.no_page_numbers {
-        if let Some(ref f) = options.footer {
+        if let Some(f) = options.footer {
             format!(
                 "align(center)[#text(size: 8.5pt, fill: luma(120))[{}]]",
                 escape_typst_content(f)
@@ -366,7 +509,7 @@ fn generate_document_preamble(options: &ConvertOptions) -> String {
         } else {
             "none".to_string()
         }
-    } else if let Some(ref f) = options.footer {
+    } else if let Some(f) = options.footer {
         format!(
             "grid(columns: (1fr, 1fr), align: (left, right), text(size: 8.5pt, fill: luma(120))[{}], text(size: 8.5pt, fill: luma(120))[#context counter(page).display(\"1 / 1\", both: true)])",
             escape_typst_content(f)
@@ -375,9 +518,14 @@ fn generate_document_preamble(options: &ConvertOptions) -> String {
         "align(center)[#text(size: 8.5pt, fill: luma(120))[#context counter(page).display(\"1 / 1\", both: true)]]".to_string()
     };
 
+    let flipped_part = match options.orientation {
+        PageOrientation::Landscape => "flipped: true, ",
+        PageOrientation::Portrait => "",
+    };
+
     preamble.push_str(&format!(
-        "#set page(paper: \"{}\", margin: {}, header: {}, footer: {})\n",
-        paper, margin, header_expr, footer_expr
+        "#set page(paper: \"{}\", {}margin: {}, header: {}, footer: {})\n",
+        paper, flipped_part, margin, header_expr, footer_expr
     ));
 
     preamble.push_str(&format!(
@@ -387,7 +535,7 @@ fn generate_document_preamble(options: &ConvertOptions) -> String {
     preamble.push_str("#set par(justify: true, leading: 0.75em)\n");
 
     // Theme specific styles
-    let theme = options.theme.as_deref().unwrap_or("github").to_lowercase();
+    let theme = options.theme.unwrap_or("github").to_lowercase();
     match theme.as_str() {
         "academic" => {
             preamble.push_str("#set heading(numbering: \"1.1 \")\n");
@@ -1048,5 +1196,77 @@ mod tests {
         let typst = translate_md_to_typst(&format!("$${}$$", latex), &ConvertOptions::default());
         let pdf = compile_typst_to_pdf(&typst, Path::new(".")).expect("Typst should compile");
         assert!(!pdf.is_empty());
+    }
+
+    #[test]
+    fn test_landscape_orientation_via_options() {
+        let md = "# Wide Table\n\n| C1 | C2 | C3 | C4 |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |";
+        let options = ConvertOptions {
+            orientation: Some("Landscape".to_string()),
+            ..Default::default()
+        };
+        let typst = translate_md_to_typst_checked(md, &options).unwrap();
+        assert!(typst.contains("flipped: true,"));
+        let pdf = compile_typst_to_pdf(&typst, Path::new(".")).expect("Typst should compile");
+        assert!(!pdf.is_empty());
+    }
+
+    #[test]
+    fn test_frontmatter_parsing_and_stripping() {
+        let md = "---\r\ntitle: Ignored Title\r\norientation: landscape\r\npaper-size: a3\r\ntheme: modern\r\nmargin: 10mm\r\nfont-family: Arial\r\nheader: Top Header\r\nfooter: Bottom Footer\r\ntoc: true\r\nno-page-numbers: true\r\n---\r\n# Real Heading\n\nBody content.";
+        let typst = translate_md_to_typst_checked(md, &ConvertOptions::default()).unwrap();
+        assert!(typst.contains("paper: \"a3\", flipped: true, margin: 10mm"));
+        assert!(typst.contains("\"Arial\""));
+        assert!(typst.contains("Top Header"));
+        assert!(typst.contains("Bottom Footer"));
+        assert!(typst.contains("#outline(indent: auto)"));
+        assert!(!typst.contains("Ignored Title"));
+        assert!(!typst.contains("orientation: landscape"));
+        assert!(typst.contains("= Real Heading"));
+    }
+
+    #[test]
+    fn test_precedence_cli_over_frontmatter_over_preset() {
+        use crate::converter::PdfPresetDefaults;
+
+        let md = "---\norientation: portrait\npaper_size: letter\n---\n\n# Content";
+        let options = ConvertOptions {
+            paper_size: Some("a5".to_string()),
+            preset_pdf_defaults: PdfPresetDefaults {
+                theme: Some("academic".to_string()),
+                paper_size: Some("a3".to_string()),
+                orientation: Some("landscape".to_string()),
+            },
+            ..Default::default()
+        };
+
+        let typst = translate_md_to_typst_checked(md, &options).unwrap();
+        // CLI paper_size ("a5") overrides frontmatter ("letter") and preset ("a3")
+        assert!(typst.contains("paper: \"a5\""));
+        // Frontmatter orientation ("portrait") overrides preset ("landscape")
+        assert!(!typst.contains("flipped: true"));
+        // Preset theme ("academic") applies when neither CLI nor frontmatter sets theme
+        assert!(typst.contains("#set heading(numbering: \"1.1 \")"));
+    }
+
+    #[test]
+    fn test_invalid_orientation_returns_error() {
+        let md = "# Hello";
+        let bad_cli = ConvertOptions {
+            orientation: Some("landscap".to_string()),
+            ..Default::default()
+        };
+        assert!(translate_md_to_typst_checked(md, &bad_cli).is_err());
+
+        let bad_fm_md = "---\norientation: diagonal\n---\n# Hello";
+        assert!(translate_md_to_typst_checked(bad_fm_md, &ConvertOptions::default()).is_err());
+    }
+
+    #[test]
+    fn test_leading_horizontal_rule_not_treated_as_frontmatter() {
+        let md = "---\n\n# Heading\n\nSome text\n\n---\n";
+        let typst = translate_md_to_typst_checked(md, &ConvertOptions::default()).unwrap();
+        assert!(typst.contains("= Heading"));
+        assert!(typst.contains("#line(length: 100%, stroke: 0.5pt + luma(180))"));
     }
 }

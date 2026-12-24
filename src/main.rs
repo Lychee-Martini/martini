@@ -98,8 +98,30 @@ fn main() {
 }
 
 fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
-    if let Some(p_name) = args.command.preset_name() {
-        martini::Preset::load(p_name)?.apply_to(&mut args.command);
+    let loaded_preset = if let Some(p_name) = args.command.preset_name() {
+        let preset = martini::Preset::load(p_name)?;
+        if let Some(ref ori) = preset.orientation {
+            martini::converter::parse_orientation(ori)?;
+        }
+        Some(preset)
+    } else {
+        None
+    };
+
+    // Capture explicit CLI PDF options before applying preset defaults so that
+    // per-document YAML frontmatter can override preset defaults while CLI flags still win.
+    let (cli_theme, cli_paper_size, cli_orientation) = match &args.command {
+        Commands::Convert {
+            theme,
+            paper_size,
+            orientation,
+            ..
+        } => (theme.clone(), paper_size.clone(), orientation.clone()),
+        _ => (None, None, None),
+    };
+
+    if let Some(ref preset) = loaded_preset {
+        preset.apply_to(&mut args.command);
     }
 
     let _keep_awake_guard = if args.keep_awake && !matches!(args.command, Commands::Awake(_)) {
@@ -149,7 +171,7 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
                         "docx" => ". Options: --overwrite",
                         "pptx" => ". Options: --pages, --overwrite",
                         "pdf" if f.from == "md" => {
-                            ". Options: --theme, --paper-size, --margin, --font-family, --header, --footer, --no-page-numbers, --toc, --overwrite"
+                            ". Options: --theme, --paper-size, --orientation, --margin, --font-family, --header, --footer, --no-page-numbers, --toc, --overwrite"
                         }
                         _ if f.from == "pdf" => ". Options: --pages, --dpi, --quality, --lossless",
                         _ if f.parameters.contains_key("overwrite") => ". Options: --overwrite",
@@ -217,8 +239,9 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
             width,
             height,
             no_upscale,
-            theme,
-            paper_size,
+            theme: _,
+            paper_size: _,
+            orientation: _,
             margin,
             font_family,
             header,
@@ -352,14 +375,22 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
                 width,
                 height,
                 no_upscale,
-                theme,
-                paper_size,
+                theme: cli_theme,
+                paper_size: cli_paper_size,
+                orientation: cli_orientation,
                 margin,
                 font_family,
                 header,
                 footer,
                 no_page_numbers,
                 toc,
+                preset_pdf_defaults: loaded_preset
+                    .map(|p| martini::converter::PdfPresetDefaults {
+                        theme: p.theme,
+                        paper_size: p.paper_size,
+                        orientation: p.orientation,
+                    })
+                    .unwrap_or_default(),
             };
 
             if is_dir {

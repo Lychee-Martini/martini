@@ -17,6 +17,7 @@ pub struct Preset {
     pub dpi: Option<u16>,
     pub theme: Option<String>,
     pub paper_size: Option<String>,
+    pub orientation: Option<String>,
 }
 
 impl Preset {
@@ -40,6 +41,7 @@ impl Preset {
                 delete_original,
                 theme,
                 paper_size,
+                orientation,
                 ..
             } => {
                 if *from == "auto"
@@ -67,6 +69,9 @@ impl Preset {
                 }
                 if paper_size.is_none() && self.paper_size.is_some() {
                     *paper_size = self.paper_size.clone();
+                }
+                if orientation.is_none() && self.orientation.is_some() {
+                    *orientation = self.orientation.clone();
                 }
             }
             crate::cli::Commands::Watch {
