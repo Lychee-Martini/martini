@@ -19,6 +19,10 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Prevent system idle sleep while running (display may still turn off)
+    #[arg(long, global = true)]
+    pub keep_awake: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -206,6 +210,9 @@ pub enum Commands {
 
     /// Erase objects or watermarks from an image using natural language or a mask
     Erase(crate::erase::EraseArgs),
+
+    /// Prevent the computer from sleeping while allowing the display to turn off
+    Awake(crate::awake::AwakeArgs),
 }
 
 impl Commands {

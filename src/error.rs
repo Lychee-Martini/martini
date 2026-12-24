@@ -28,6 +28,9 @@ pub enum MartiniError {
 
     #[error("PDF rendering error: {0}")]
     PdfRender(String),
+
+    #[error("Keep-awake error: {reason}")]
+    AwakeError { reason: String },
 }
 
 impl MartiniError {
@@ -36,7 +39,10 @@ impl MartiniError {
         match self {
             MartiniError::InputFileNotFound { .. } => 2,
             MartiniError::InvalidInputData { .. } | MartiniError::SvgParse(_) => 3,
-            MartiniError::Rendering(_) | MartiniError::Image(_) | MartiniError::PdfRender(_) => 4,
+            MartiniError::Rendering(_)
+            | MartiniError::Image(_)
+            | MartiniError::PdfRender(_)
+            | MartiniError::AwakeError { .. } => 4,
             MartiniError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => 2,
             MartiniError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => 5,
             MartiniError::Io(_) => 4, // General system/io processing issue
