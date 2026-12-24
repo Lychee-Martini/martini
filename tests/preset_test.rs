@@ -17,6 +17,11 @@ lossless = false
 [presets.data-sync]
 from = "csv"
 to = "json"
+
+[presets.wide-pdf]
+to = "pdf"
+paper_size = "a4"
+orientation = "landscape"
 "#,
     )
     .unwrap();
@@ -30,6 +35,11 @@ to = "json"
     let data_preset = manager.get("data-sync").expect("data-sync should exist");
     assert_eq!(data_preset.from.as_deref(), Some("csv"));
     assert_eq!(data_preset.to, "json");
+
+    let pdf_preset = manager.get("wide-pdf").expect("wide-pdf should exist");
+    assert_eq!(pdf_preset.to, "pdf");
+    assert_eq!(pdf_preset.paper_size.as_deref(), Some("a4"));
+    assert_eq!(pdf_preset.orientation.as_deref(), Some("landscape"));
 }
 
 #[test]
@@ -50,6 +60,7 @@ fn test_preset_apply_to_convert_and_watch() {
         dpi: Some(300),
         theme: Some("modern".to_string()),
         paper_size: Some("a4".to_string()),
+        orientation: Some("landscape".to_string()),
     };
 
     // Test Convert with auto from and None to
@@ -74,6 +85,7 @@ fn test_preset_apply_to_convert_and_watch() {
         no_upscale: false,
         theme: None,
         paper_size: None,
+        orientation: None,
         margin: None,
         font_family: None,
         header: None,
@@ -95,6 +107,7 @@ fn test_preset_apply_to_convert_and_watch() {
         delete_original,
         theme,
         paper_size,
+        orientation,
         ..
     } = convert_cmd
     {
@@ -106,6 +119,7 @@ fn test_preset_apply_to_convert_and_watch() {
         assert!(delete_original);
         assert_eq!(theme, Some("modern".to_string()));
         assert_eq!(paper_size, Some("a4".to_string()));
+        assert_eq!(orientation, Some("landscape".to_string()));
     } else {
         panic!("expected Commands::Convert");
     }

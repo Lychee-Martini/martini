@@ -125,14 +125,47 @@ impl Default for ConvertOptions {
             no_upscale: false,
             theme: None,
             paper_size: None,
+            orientation: None,
             margin: None,
             font_family: None,
             header: None,
             footer: None,
             no_page_numbers: false,
             toc: false,
+            preset_pdf_defaults: PdfPresetDefaults::default(),
         }
     }
+}
+
+/// Supported page orientations for Markdown-to-PDF rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageOrientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+/// Parses and validates a page orientation string (`portrait` or `landscape`, case-insensitive).
+pub fn parse_orientation(value: &str) -> Result<PageOrientation, MartiniError> {
+    match value.trim().to_lowercase().as_str() {
+        "portrait" => Ok(PageOrientation::Portrait),
+        "landscape" => Ok(PageOrientation::Landscape),
+        _ => Err(MartiniError::InvalidInputData {
+            reason: format!(
+                "Invalid orientation '{}'. Expected 'portrait' or 'landscape'.",
+                value
+            ),
+        }),
+    }
+}
+
+/// Preset-level defaults for Markdown-to-PDF options, kept separate from explicit CLI flags
+/// so that per-document YAML frontmatter can override preset defaults while CLI flags still win.
+#[derive(Debug, Clone, Default)]
+pub struct PdfPresetDefaults {
+    pub theme: Option<String>,
+    pub paper_size: Option<String>,
+    pub orientation: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,12 +183,14 @@ pub struct ConvertOptions {
     pub no_upscale: bool,
     pub theme: Option<String>,
     pub paper_size: Option<String>,
+    pub orientation: Option<String>,
     pub margin: Option<String>,
     pub font_family: Option<String>,
     pub header: Option<String>,
     pub footer: Option<String>,
     pub no_page_numbers: bool,
     pub toc: bool,
+    pub preset_pdf_defaults: PdfPresetDefaults,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -312,6 +347,10 @@ pub fn all_capabilities() -> Vec<FormatCapability> {
                 (
                     "paper_size",
                     "string ('a4', 'letter', 'a3', 'a5', default 'a4')",
+                ),
+                (
+                    "orientation",
+                    "string ('portrait', 'landscape', default 'portrait')",
                 ),
                 ("margin", "string (e.g. '20mm', '1in', default '20mm')"),
                 ("font_family", "string (custom font family name)"),
