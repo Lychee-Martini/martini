@@ -127,6 +127,10 @@ pub enum Commands {
         #[arg(long)]
         paper_size: Option<String>,
 
+        /// Paper orientation for PDF rendering (portrait, landscape)
+        #[arg(long, value_parser = parse_orientation_arg)]
+        orientation: Option<String>,
+
         /// Page margins for PDF (e.g. '20mm', '1in')
         #[arg(long)]
         margin: Option<String>,
@@ -221,6 +225,17 @@ impl Commands {
             Commands::Convert { preset, .. } | Commands::Watch { preset, .. } => preset.as_deref(),
             _ => None,
         }
+    }
+}
+
+fn parse_orientation_arg(value: &str) -> Result<String, String> {
+    match value.trim().to_lowercase().as_str() {
+        "portrait" => Ok("portrait".to_string()),
+        "landscape" => Ok("landscape".to_string()),
+        _ => Err(format!(
+            "invalid orientation '{}': expected 'portrait' or 'landscape'",
+            value
+        )),
     }
 }
 

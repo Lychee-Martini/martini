@@ -687,6 +687,105 @@ fn test_convert_md_to_pdf_all_themes() {
 }
 
 #[test]
+fn test_convert_md_to_pdf_landscape() {
+    let temp_dir = tempdir().unwrap();
+    let input_md = temp_dir.path().join("wide_table.md");
+    let output_pdf = temp_dir.path().join("wide_table.pdf");
+    fs::write(
+        &input_md,
+        "# Wide Report\n\n| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 | Col7 | Col8 |\n|---|---|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::cargo_bin("martini").unwrap();
+    cmd.arg("convert")
+        .arg("-i")
+        .arg(&input_md)
+        .arg("-o")
+        .arg(&output_pdf)
+        .arg("--orientation")
+        .arg("landscape")
+        .assert()
+        .success();
+
+    assert!(output_pdf.exists());
+    let _lock = PDFIUM_LOCK.lock().unwrap();
+    let pdfium = get_pdfium_for_test();
+    let doc = pdfium.load_pdf_from_file(&output_pdf, None).unwrap();
+    let page = doc.pages().get(0).unwrap();
+    assert!(
+        page.width().value > page.height().value,
+        "Expected landscape page (width > height), got {}x{}",
+        page.width().value,
+        page.height().value
+    );
+}
+
+#[test]
+fn test_convert_md_to_pdf_invalid_orientation_fails() {
+    let temp_dir = tempdir().unwrap();
+    let output_pdf = temp_dir.path().join("bad.pdf");
+
+    let mut cmd = Command::cargo_bin("martini").unwrap();
+    cmd.arg("convert")
+        .arg("-i")
+        .arg("tests/fixtures/sample.md")
+        .arg("-o")
+        .arg(&output_pdf)
+        .arg("--orientation")
+        .arg("landscap")
+        .assert()
+        .failure();
+}
+
+#[test]
+fn test_convert_md_to_pdf_frontmatter_and_cli_override() {
+    let temp_dir = tempdir().unwrap();
+    let input_md = temp_dir.path().join("fm_landscape.md");
+    let fm_pdf = temp_dir.path().join("fm_landscape.pdf");
+    let override_pdf = temp_dir.path().join("cli_portrait.pdf");
+
+    fs::write(
+        &input_md,
+        "---\norientation: landscape\n---\n\n# Wide Data\n\n| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n",
+    )
+    .unwrap();
+
+    Command::cargo_bin("martini")
+        .unwrap()
+        .arg("convert")
+        .arg("-i")
+        .arg(&input_md)
+        .arg("-o")
+        .arg(&fm_pdf)
+        .assert()
+        .success();
+
+    Command::cargo_bin("martini")
+        .unwrap()
+        .arg("convert")
+        .arg("-i")
+        .arg(&input_md)
+        .arg("-o")
+        .arg(&override_pdf)
+        .arg("--orientation")
+        .arg("portrait")
+        .assert()
+        .success();
+
+    let _lock = PDFIUM_LOCK.lock().unwrap();
+    let pdfium = get_pdfium_for_test();
+
+    let fm_doc = pdfium.load_pdf_from_file(&fm_pdf, None).unwrap();
+    let fm_page = fm_doc.pages().get(0).unwrap();
+    assert!(fm_page.width().value > fm_page.height().value);
+
+    let ov_doc = pdfium.load_pdf_from_file(&override_pdf, None).unwrap();
+    let ov_page = ov_doc.pages().get(0).unwrap();
+    assert!(ov_page.height().value > ov_page.width().value);
+}
+
+#[test]
 fn test_batch_convert_md_to_pdf() {
     let temp_dir = tempdir().unwrap();
     let input_dir = temp_dir.path().join("docs");

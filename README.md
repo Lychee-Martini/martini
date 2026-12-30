@@ -17,7 +17,7 @@ A modern, extensible, and high-performance CLI format converter written in Rust.
 - ☕ **Keep System Awake (`martini awake` & `--keep-awake`)**: Prevent idle system sleep while still allowing the display to turn off—zero extra dependencies across Windows (`SetThreadExecutionState`), macOS (`caffeinate -i`), and Linux (`systemd-inhibit --what=idle`). Supports indefinite mode, `--duration` timers, wrapping arbitrary commands (`-- <cmd>`), and a global `--keep-awake` flag for long-running conversions or watchers.
 - 🏎️ **Concurrently Optimized Batch Processing**: Process a single file or a whole directory concurrently using a `rayon` thread pool. Includes customizable worker threads and directory recursion (`-r`).
 - 📝 **Markdown to PDF & Word (DOCX)**:
-  - **Pure Rust Markdown to PDF**: Powered by an embedded `typst` typesetting engine with zero external dependencies. Supports auto-detection of CJK system fonts (Microsoft YaHei, PingFang SC, Noto Sans CJK), customizable themes (`github`, `academic`, `modern`, `minimal`), paper sizes (A4, Letter, A3, A5), margins, headers/footers, page numbers, automatic table of contents (`--toc`), syntax-highlighted code blocks, GFM tables, and LaTeX math formulas.
+  - **Pure Rust Markdown to PDF**: Powered by an embedded `typst` typesetting engine with zero external dependencies. Supports auto-detection of CJK system fonts (Microsoft YaHei, PingFang SC, Noto Sans CJK), customizable themes (`github`, `academic`, `modern`, `minimal`), paper sizes (A4, Letter, A3, A5), page orientations (`portrait`, `landscape`), margins, headers/footers, page numbers, automatic table of contents (`--toc`), YAML frontmatter metadata, syntax-highlighted code blocks, GFM tables, and LaTeX math formulas.
   - **Markdown to DOCX**: Convert Markdown files directly to Microsoft Word (`.docx`) files natively.
 - 📽️ **PDF to Editable PowerPoint Presentation (`.pptx`)**:
   - **Pure Rust In-Process Slide Reconstruction**: Reconstructs presentations directly from PDF vector display lists into clean, native OpenXML (`.pptx`) presentation decks without LibreOffice, MS Office, or Python dependencies.
@@ -135,7 +135,7 @@ Supported Conversions:
 - pdf -> [png/jpg/webp/avif]: Convert PDF pages to images. Options: --pages, --dpi, --quality, --lossless
 - pdf -> pptx: Convert PDF documents to editable Microsoft PowerPoint (PPTX) presentations. Options: --pages, --overwrite
 - md -> docx: Convert Markdown documents to Microsoft Word (DOCX) files. Options: --overwrite
-- md -> pdf: Convert Markdown documents to PDF files with Pure Rust engine. Options: --theme, --paper-size, --margin, --font-family, --header, --footer, --no-page-numbers, --toc, --overwrite
+- md -> pdf: Convert Markdown documents to PDF files with Pure Rust engine. Options: --theme, --paper-size, --orientation, --margin, --font-family, --header, --footer, --no-page-numbers, --toc, --overwrite
 - [json/yaml/toml/csv/tsv] -> [json/yaml/toml/csv/tsv]: Convert structured data between JSON, YAML, TOML, CSV, and TSV formats. Options: --overwrite
 - [zip/tar/gz/tar.gz] -> [zip/tar/gz/tar.gz]: Convert compressed archives between ZIP, TAR, and TAR.GZ formats. Options: --overwrite
 ```
@@ -255,8 +255,21 @@ martini convert -i README.md -o output.pdf --theme modern --paper-size letter --
 # Convert with custom margins, header, and footer
 martini convert -i report.md -o report.pdf --margin 15mm --header "Internal Report" --footer "Confidential"
 
+# Convert with landscape paper orientation (ideal for wide data tables)
+martini convert -i report.md -o report.pdf --orientation landscape
+
 # Available themes: github (default), academic, modern, minimal
 martini convert -i paper.md -o paper.pdf --theme academic
+```
+
+You can also declare PDF options directly in a leading YAML frontmatter block in your Markdown file (CLI flags take highest precedence over frontmatter and presets):
+
+```markdown
+---
+orientation: landscape
+paper_size: a4
+theme: modern
+---
 ```
 
 ### 8. Convert Markdown to Word (DOCX)
@@ -367,6 +380,7 @@ lossless = false
 to = "pdf"
 theme = "academic"
 paper_size = "a4"
+orientation = "landscape"
 toc = true
 ```
 
