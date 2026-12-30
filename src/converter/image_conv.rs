@@ -185,15 +185,25 @@ pub fn encode_image(
             ),
             options,
         ),
-        Format::Jpg => encode_with_format(
-            img,
-            ImageFormat::Jpeg,
-            format!(
-                "Converted image from {} to {} (quality: {}, lossless: {})",
-                from, to, options.quality, options.lossless
-            ),
-            options,
-        ),
+        Format::Jpg => {
+            let target_img = img.ok_or_else(|| MartiniError::InvalidInputData {
+                reason: "Failed to decode/render input image".to_string(),
+            })?;
+            let quality = options.quality.clamp(1, 100);
+            let rgb_img = DynamicImage::ImageRgb8(target_img.to_rgb8());
+            let mut bytes = Vec::new();
+            let mut encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality);
+            encoder.encode_image(&rgb_img)?;
+            Ok(vec![EncodedFile {
+                path: options.output_path.clone(),
+                bytes,
+                description: format!(
+                    "Converted image from {} to {} (quality: {})",
+                    from, to, quality
+                ),
+            }])
+        }
         Format::Favicon => generate_favicon(tree, img, options),
         Format::Bmp => encode_with_format(
             img,
@@ -605,5 +615,81 @@ pub(crate) mod tests {
             calculate_dimensions(800, 600, Some(1600), Some(1600), true),
             (800, 600)
         );
+    }
+
+    fn make_noisy_rgb_image(width: u32, height: u32) -> image::DynamicImage {
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut buf = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::new(width, height);
+        for pixel in buf.pixels_mut() {
+            let mut next_byte = || -> u8 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            };
+            *pixel = image::Rgb([next_byte(), next_byte(), next_byte()]);
+        }
+        image::DynamicImage::ImageRgb8(buf)
+    }
+
+    #[test]
+    fn test_jpeg_quality_controls_output_size() {
+        use super::encode_image;
+        use crate::converter::{ConvertOptions, Format};
+
+        let img = make_noisy_rgb_image(128, 128);
+        let encode_with_q = |q: u8| -> Vec<u8> {
+            let opts = ConvertOptions {
+                quality: q,
+                output_path: std::path::PathBuf::from("out.jpg"),
+                ..Default::default()
+            };
+            let files = encode_image(Format::Png, Format::Jpg, None, Some(&img), &opts).unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(files[0].bytes.starts_with(&[0xFF, 0xD8]));
+            image::load_from_memory(&files[0].bytes).expect("valid JPEG");
+            files[0].bytes.clone()
+        };
+
+        let low = encode_with_q(10);
+        let mid = encode_with_q(80);
+        let high = encode_with_q(95);
+
+        assert_ne!(low, high);
+        assert!(
+            low.len() < mid.len(),
+            "Expected q=10 ({}) < q=80 ({})",
+            low.len(),
+            mid.len()
+        );
+        assert!(
+            mid.len() < high.len(),
+            "Expected q=80 ({}) < q=95 ({})",
+            mid.len(),
+            high.len()
+        );
+    }
+
+    #[test]
+    fn test_jpeg_rgba_input_and_quality_clamping() {
+        use super::encode_image;
+        use crate::converter::{ConvertOptions, Format};
+
+        let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([200, 100, 50, 128]),
+        ));
+
+        for q in [0_u8, 200_u8] {
+            let opts = ConvertOptions {
+                quality: q,
+                output_path: std::path::PathBuf::from("clamped.jpg"),
+                ..Default::default()
+            };
+            let files = encode_image(Format::Png, Format::Jpg, None, Some(&rgba), &opts).unwrap();
+            assert!(files[0].bytes.starts_with(&[0xFF, 0xD8]));
+            image::load_from_memory(&files[0].bytes).expect("valid JPEG");
+        }
     }
 }
