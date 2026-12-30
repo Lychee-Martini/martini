@@ -25,6 +25,7 @@ where
             matches!(
                 s,
                 "convert"
+                    | "paste"
                     | "list-formats"
                     | "preset"
                     | "watch"
@@ -155,6 +156,8 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
                     };
                     let display_to = if f.to == "png, jpg, jpeg, webp, avif" {
                         "[png/jpg/webp/avif]".to_string()
+                    } else if f.from == "clipboard" {
+                        "[webp/avif/both/png/jpg/bmp/tiff/qoi/favicon]".to_string()
                     } else if f.to == "json, yaml, toml, csv, tsv" {
                         "[json/yaml/toml/csv/tsv]".to_string()
                     } else if f.to == "zip, tar, gz, tar.gz" {
@@ -172,6 +175,9 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
                         "pptx" => ". Options: --pages, --overwrite",
                         "pdf" if f.from == "md" => {
                             ". Options: --theme, --paper-size, --orientation, --margin, --font-family, --header, --footer, --no-page-numbers, --toc, --overwrite"
+                        }
+                        _ if f.from == "clipboard" => {
+                            ". Options: --quality, --lossless, --width, --height, --no-upscale, --package, --overwrite"
                         }
                         _ if f.from == "pdf" => ". Options: --pages, --dpi, --quality, --lossless",
                         _ if f.parameters.contains_key("overwrite") => ". Options: --overwrite",
@@ -225,6 +231,7 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
             to,
             input,
             input_flag,
+            clipboard,
             output,
             output_flag,
             package,
@@ -250,10 +257,30 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
             toc,
             preset: _,
         } => {
+            let output = output.or(output_flag);
+            if clipboard {
+                if !from.eq_ignore_ascii_case("auto") && !from.eq_ignore_ascii_case("clipboard") {
+                    return Err(MartiniError::UnsupportedConversion {
+                        from,
+                        to: to.unwrap_or_else(|| "webp".to_string()),
+                    });
+                }
+                let base_options = ConvertOptions {
+                    package,
+                    quality,
+                    lossless,
+                    overwrite,
+                    width,
+                    height,
+                    no_upscale,
+                    ..Default::default()
+                };
+                return run_clipboard_convert(to, output, args.json, base_options);
+            }
+
             let input = input
                 .or(input_flag)
                 .expect("Input must be provided either as positional argument or via --input");
-            let output = output.or(output_flag);
             let input_str = input.to_string_lossy();
             let is_glob = is_glob_pattern(&input);
 
@@ -610,6 +637,32 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
                 Ok(0)
             }
         }
+        Commands::Paste {
+            output,
+            output_flag,
+            to,
+            package,
+            quality,
+            lossless,
+            overwrite,
+            width,
+            height,
+            no_upscale,
+            preset: _,
+        } => {
+            let output = output.or(output_flag);
+            let base_options = ConvertOptions {
+                package,
+                quality,
+                lossless,
+                overwrite,
+                width,
+                height,
+                no_upscale,
+                ..Default::default()
+            };
+            run_clipboard_convert(to, output, args.json, base_options)
+        }
         Commands::Watch {
             input,
             output,
@@ -672,6 +725,57 @@ fn run(mut args: CliArgs) -> Result<i32, MartiniError> {
         }
         Commands::Awake(awake_args) => {
             martini::awake::run_awake(&awake_args, args.quiet, args.json)
+        }
+    }
+}
+
+fn run_clipboard_convert(
+    to: Option<String>,
+    output: Option<std::path::PathBuf>,
+    json: bool,
+    base_options: ConvertOptions,
+) -> Result<i32, MartiniError> {
+    let package = base_options.package;
+    let req = martini::clipboard::ClipboardConvertRequest {
+        to,
+        output,
+        json,
+        base_options,
+        stem_override: None,
+    };
+
+    let mut provider = martini::clipboard::SystemClipboard::new();
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    let outcome = martini::clipboard::convert_from_clipboard(&mut provider, &req, &mut handle)?;
+
+    match outcome {
+        martini::clipboard::ClipboardConvertOutcome::WrittenToStdout => Ok(0),
+        martini::clipboard::ClipboardConvertOutcome::WrittenFiles(final_result) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&final_result).unwrap());
+            } else {
+                println!("\n✨ Conversion successful!");
+                println!("----------------------------------");
+                for file in &final_result.output_files {
+                    println!("📄 Path:        {}", file.path);
+                    println!("   Size:        {} bytes", file.size_bytes);
+                    println!("   Description: {}", file.description);
+                    println!();
+                }
+
+                if package && final_result.to == Format::Favicon {
+                    println!("HTML Tags (copy-paste into your index.html head):");
+                    println!("--------------------------------------------------");
+                    let html_tags = r#"<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="manifest" href="/site.webmanifest">"#;
+                    println!("{}", html_tags);
+                    println!("--------------------------------------------------");
+                }
+            }
+            Ok(0)
         }
     }
 }
@@ -789,6 +893,25 @@ mod tests {
         let normalized = normalize_args(args);
         let strs: Vec<_> = normalized.iter().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(strs, vec!["martini"]);
+    }
+
+    #[test]
+    fn test_normalize_args_paste() {
+        let args = vec!["martini", "paste", "out.webp"];
+        let normalized = normalize_args(args);
+        let strs: Vec<_> = normalized.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(strs, vec!["martini", "paste", "out.webp"]);
+    }
+
+    #[test]
+    fn test_normalize_args_clipboard_flag() {
+        let args = vec!["martini", "--clipboard", "-o", "out.webp"];
+        let normalized = normalize_args(args);
+        let strs: Vec<_> = normalized.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(
+            strs,
+            vec!["martini", "convert", "--clipboard", "-o", "out.webp"]
+        );
     }
 
     #[test]

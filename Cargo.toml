@@ -82,6 +82,10 @@ dirs = "7.0.0"
 # File watching
 notify = "8.2.1"
 
+# Clipboard & Timestamps
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
 
 # Error handling and logs
 thiserror = "2.0.21"

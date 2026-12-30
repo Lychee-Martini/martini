@@ -94,6 +94,26 @@ impl Preset {
                     *move_originals = self.move_originals.clone();
                 }
             }
+            crate::cli::Commands::Paste {
+                to,
+                quality,
+                lossless,
+                overwrite,
+                ..
+            } => {
+                if to.is_none() {
+                    *to = Some(self.to.clone());
+                }
+                if let Some(q) = self.quality {
+                    *quality = q;
+                }
+                if let Some(l) = self.lossless {
+                    *lossless = l;
+                }
+                if let Some(o) = self.overwrite {
+                    *overwrite = o;
+                }
+            }
             _ => {}
         }
     }

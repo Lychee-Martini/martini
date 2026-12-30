@@ -43,8 +43,8 @@ pub enum Commands {
         /// Path to the input file or directory (positional)
         #[arg(
             value_name = "INPUT",
-            conflicts_with = "input_flag",
-            required_unless_present = "input_flag"
+            conflicts_with_all = ["input_flag", "clipboard"],
+            required_unless_present_any = ["input_flag", "clipboard"]
         )]
         input: Option<PathBuf>,
 
@@ -53,10 +53,14 @@ pub enum Commands {
             short = 'i',
             long = "input",
             value_name = "INPUT",
-            conflicts_with = "input",
-            required_unless_present = "input"
+            conflicts_with_all = ["input", "clipboard"],
+            required_unless_present_any = ["input", "clipboard"]
         )]
         input_flag: Option<PathBuf>,
+
+        /// Read input image from the system clipboard
+        #[arg(short = 'c', long, conflicts_with_all = ["input", "input_flag"])]
+        clipboard: bool,
 
         /// Path to the output file or directory (positional, optional)
         #[arg(value_name = "OUTPUT", conflicts_with = "output_flag")]
@@ -160,6 +164,58 @@ pub enum Commands {
         preset: Option<String>,
     },
 
+    /// Read an image from the system clipboard and convert it directly
+    Paste {
+        /// Path to the output file, directory, or '-' for stdout (optional)
+        #[arg(value_name = "OUTPUT", conflicts_with = "output_flag")]
+        output: Option<PathBuf>,
+
+        /// Path to the output file, directory, or '-' for stdout (flag, optional)
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "OUTPUT",
+            conflicts_with = "output"
+        )]
+        output_flag: Option<PathBuf>,
+
+        /// Target format (webp, avif, both, png, jpg, bmp, tiff, qoi, favicon)
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Generate a full favicon package instead of a single .ico file (only for favicon target)
+        #[arg(long)]
+        package: bool,
+
+        /// Compression quality (1-100, default 80)
+        #[arg(long, default_value_t = 80)]
+        quality: u8,
+
+        /// Enable lossless compression
+        #[arg(long)]
+        lossless: bool,
+
+        /// Overwrite output files if they already exist
+        #[arg(long)]
+        overwrite: bool,
+
+        /// Target width in pixels (optional)
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Target height in pixels (optional)
+        #[arg(long)]
+        height: Option<u32>,
+
+        /// Prevent upscaling of images smaller than the target dimensions
+        #[arg(long)]
+        no_upscale: bool,
+
+        /// Apply a named preset from martini-presets.toml
+        #[arg(long)]
+        preset: Option<String>,
+    },
+
     /// List all supported format conversions and their parameters
     ListFormats,
 
@@ -222,7 +278,9 @@ pub enum Commands {
 impl Commands {
     pub fn preset_name(&self) -> Option<&str> {
         match self {
-            Commands::Convert { preset, .. } | Commands::Watch { preset, .. } => preset.as_deref(),
+            Commands::Convert { preset, .. }
+            | Commands::Watch { preset, .. }
+            | Commands::Paste { preset, .. } => preset.as_deref(),
             _ => None,
         }
     }

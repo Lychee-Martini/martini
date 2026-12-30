@@ -6,6 +6,7 @@ A modern, extensible, and high-performance CLI format converter written in Rust.
 
 - 🎨 **Pure Rust SVG rendering engine**: Powered by `resvg` and `tiny-skia`. Self-contained and fully portable across Windows, macOS, and Linux without native system dependencies (like Cairo or Glib).
 - 🖼️ **Unified Image Conversion**: Supports converting between SVG, PNG, JPG/JPEG, WebP, AVIF, BMP, TIFF, and QOI in any combination.
+- 📋 **Clipboard Image Conversion (`martini paste` / `--clipboard`)**: Read screenshots or copied image files (including SVG) directly from the system clipboard and convert them to WebP, AVIF, `both`, PNG, JPG, BMP, TIFF, QOI, or Favicon—with automatic timestamped naming (`clipboard_YYYYMMDD_HHMMSS.webp`) and `-o -` stdout binary piping.
 - 📦 **Favicon generation from any source**: Converts **both** SVG vector files (rendered dynamically at multiple resolutions) and standard raster images (downscaled using Lanczos3 filtering) to a favicon:
   - **Default**: Generates a standard multi-resolution `favicon.ico` containing `16x16`, `32x32`, and `48x48` dimensions.
   - **Package Mode (`--package`)**: Generates a comprehensive modern suite of assets including `favicon.ico`, PNGs (16x16, 32x32, 180x180, 192x192, 512x512), `site.webmanifest`, and copy-pasteable HTML header tags.
@@ -123,6 +124,7 @@ Output:
 
 ```text
 Supported Conversions:
+- clipboard -> [webp/avif/both/png/jpg/bmp/tiff/qoi/favicon]: Read an image from the system clipboard and convert it to an image format. Options: --quality, --lossless, --width, --height, --no-upscale, --package, --overwrite
 - [any] -> favicon: Convert an SVG or raster image to a Chrome favicon (.ico or full favicon package). Options: --package
 - [any] -> png: Convert images to PNG format
 - [any] -> jpg: Convert images to JPEG format. Options: --quality
@@ -428,6 +430,30 @@ martini erase photo.jpg -t text --json
 ```
 
 All inpainting runs locally and offline on CPU with zero cloud API dependencies, complete privacy, and memory consumption under 2 GB.
+
+### 15. Convert Image from System Clipboard (`martini paste` & `--clipboard`)
+
+Read a screenshot, browser "Copy Image", or single copied image file (including `.svg`) directly from the system clipboard and encode it to WebP, AVIF, or any supported image format:
+
+```bash
+# Paste clipboard image to ./clipboard_YYYYMMDD_HHMMSS.webp (auto-named)
+martini paste
+
+# Paste clipboard image to an explicit WebP or AVIF file
+martini paste screenshot.webp
+martini paste --to avif --quality 75 -o ./captures/
+
+# Equivalent flag on convert (also works with default subcommand shorthand)
+martini convert --clipboard -o shot.webp
+martini -c --to both -o shot.webp
+
+# Resize clipboard image and convert to lossless WebP
+martini paste resized.webp --width 1280 --lossless
+
+# Stream raw encoded image bytes directly to stdout for piping
+martini paste -o - --to webp > piped.webp
+martini paste - --to avif > piped.avif
+```
 
 ### 15. Keep System Awake (`martini awake` & `--keep-awake`)
 
