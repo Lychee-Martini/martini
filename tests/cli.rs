@@ -1010,3 +1010,64 @@ fn test_cli_convert_pdf_to_pptx() {
     let metadata = fs::metadata(&pptx_path).unwrap();
     assert!(metadata.len() > 0);
 }
+
+#[test]
+fn test_convert_jpeg_respects_quality() {
+    let temp_dir = tempdir().unwrap();
+    let input_png = temp_dir.path().join("noise.png");
+    let low_jpg = temp_dir.path().join("low.jpg");
+    let high_jpg = temp_dir.path().join("high.jpg");
+
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut img = image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::new(128, 128);
+    for pixel in img.pixels_mut() {
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        *pixel = image::Rgb([next_byte(), next_byte(), next_byte()]);
+    }
+    img.save(&input_png).unwrap();
+
+    Command::cargo_bin("martini")
+        .unwrap()
+        .args([
+            "convert",
+            "-i",
+            input_png.to_str().unwrap(),
+            "-o",
+            low_jpg.to_str().unwrap(),
+            "--quality",
+            "10",
+        ])
+        .assert()
+        .success();
+
+    Command::cargo_bin("martini")
+        .unwrap()
+        .args([
+            "convert",
+            "-i",
+            input_png.to_str().unwrap(),
+            "-o",
+            high_jpg.to_str().unwrap(),
+            "--quality",
+            "90",
+        ])
+        .assert()
+        .success();
+
+    let low_bytes = fs::read(&low_jpg).unwrap();
+    let high_bytes = fs::read(&high_jpg).unwrap();
+    assert!(low_bytes.starts_with(&[0xFF, 0xD8]));
+    assert!(high_bytes.starts_with(&[0xFF, 0xD8]));
+    assert_ne!(low_bytes, high_bytes);
+    assert!(
+        low_bytes.len() < high_bytes.len(),
+        "Expected --quality 10 ({}) < --quality 90 ({})",
+        low_bytes.len(),
+        high_bytes.len()
+    );
+}
