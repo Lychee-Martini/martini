@@ -69,6 +69,7 @@ fn test_preset_apply_to_convert_and_watch() {
         to: None,
         input: Some(PathBuf::from("in.png")),
         input_flag: None,
+        clipboard: false,
         output: None,
         output_flag: None,
         package: false,
@@ -155,5 +156,39 @@ fn test_preset_apply_to_convert_and_watch() {
         assert_eq!(move_originals, Some(PathBuf::from("/backup")));
     } else {
         panic!("expected Commands::Watch");
+    }
+
+    // Test Paste
+    let mut paste_cmd = Commands::Paste {
+        output: None,
+        output_flag: None,
+        to: None,
+        package: false,
+        quality: 80,
+        lossless: false,
+        overwrite: false,
+        width: None,
+        height: None,
+        no_upscale: false,
+        preset: Some("test".to_string()),
+    };
+
+    assert_eq!(paste_cmd.preset_name(), Some("test"));
+    preset.apply_to(&mut paste_cmd);
+
+    if let Commands::Paste {
+        to,
+        quality,
+        lossless,
+        overwrite,
+        ..
+    } = paste_cmd
+    {
+        assert_eq!(to, Some("webp".to_string()));
+        assert_eq!(quality, 85);
+        assert!(lossless);
+        assert!(overwrite);
+    } else {
+        panic!("expected Commands::Paste");
     }
 }

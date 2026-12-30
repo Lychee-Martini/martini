@@ -31,6 +31,9 @@ pub enum MartiniError {
 
     #[error("Keep-awake error: {reason}")]
     AwakeError { reason: String },
+
+    #[error("Clipboard error: {reason}")]
+    ClipboardError { reason: String },
 }
 
 impl MartiniError {
@@ -42,7 +45,8 @@ impl MartiniError {
             MartiniError::Rendering(_)
             | MartiniError::Image(_)
             | MartiniError::PdfRender(_)
-            | MartiniError::AwakeError { .. } => 4,
+            | MartiniError::AwakeError { .. }
+            | MartiniError::ClipboardError { .. } => 4,
             MartiniError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => 2,
             MartiniError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => 5,
             MartiniError::Io(_) => 4, // General system/io processing issue

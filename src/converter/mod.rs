@@ -48,6 +48,38 @@ pub enum Format {
     Bmp,
     Tiff,
     Qoi,
+    // Virtual input source
+    Clipboard,
+}
+
+impl Format {
+    pub fn is_image_input(self) -> bool {
+        matches!(
+            self,
+            Format::Svg
+                | Format::Png
+                | Format::Jpg
+                | Format::Webp
+                | Format::Avif
+                | Format::Bmp
+                | Format::Tiff
+                | Format::Qoi
+        )
+    }
+
+    pub fn is_image_output(self) -> bool {
+        matches!(
+            self,
+            Format::Favicon
+                | Format::Png
+                | Format::Jpg
+                | Format::Webp
+                | Format::Avif
+                | Format::Bmp
+                | Format::Tiff
+                | Format::Qoi
+        )
+    }
 }
 
 impl FromStr for Format {
@@ -76,6 +108,7 @@ impl FromStr for Format {
             "bmp" => Ok(Format::Bmp),
             "tiff" | "tif" => Ok(Format::Tiff),
             "qoi" => Ok(Format::Qoi),
+            "clipboard" => Ok(Format::Clipboard),
             _ => Err(format!("Unsupported format: '{}'", s)),
         }
     }
@@ -105,6 +138,7 @@ impl std::fmt::Display for Format {
             Format::Bmp => write!(f, "bmp"),
             Format::Tiff => write!(f, "tiff"),
             Format::Qoi => write!(f, "qoi"),
+            Format::Clipboard => write!(f, "clipboard"),
         }
     }
 }
@@ -232,6 +266,24 @@ pub fn all_capabilities() -> Vec<FormatCapability> {
     ];
 
     vec![
+        FormatCapability::new(
+            "clipboard",
+            "webp, avif, both, png, jpg, bmp, tiff, qoi, favicon",
+            "Read an image from the system clipboard and convert it to an image format",
+            &[
+                ("quality", "integer (1-100, default 80)"),
+                ("lossless", "boolean (default false)"),
+                ("width", "integer (optional)"),
+                ("height", "integer (optional)"),
+                ("no_upscale", "boolean (default false)"),
+                ("package", "boolean (for favicon output, default false)"),
+                ("overwrite", "boolean (default false)"),
+                (
+                    "output",
+                    "string (file path, directory, or '-' for stdout; optional)",
+                ),
+            ],
+        ),
         FormatCapability::new(
             img_from,
             "favicon",
@@ -399,6 +451,12 @@ pub fn convert(
     input_data: &[u8],
     options: &ConvertOptions,
 ) -> Result<ConversionResult, MartiniError> {
+    if to == Format::Clipboard {
+        return Err(MartiniError::UnsupportedConversion {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
     if from == Format::Pdf && to == Format::Pptx {
         pptx::convert_pdf_to_pptx(input_data, options)
     } else if from == Format::Md && to == Format::Pdf {

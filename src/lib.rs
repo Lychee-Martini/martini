@@ -1,5 +1,6 @@
 pub mod awake;
 pub mod cli;
+pub mod clipboard;
 pub mod converter;
 pub mod erase;
 pub mod error;

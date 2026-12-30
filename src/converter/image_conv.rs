@@ -15,6 +15,34 @@ pub fn convert_image(
     input_data: &[u8],
     options: &ConvertOptions,
 ) -> Result<ConversionResult, MartiniError> {
+    let encoded_files = convert_image_to_encoded_files(from, to, input_data, options)?;
+
+    let mut output_files = Vec::new();
+    for file in encoded_files {
+        if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&file.path, &file.bytes)?;
+        output_files.push(OutputFileMetadata {
+            path: file.path.to_string_lossy().to_string(),
+            size_bytes: file.bytes.len() as u64,
+            description: file.description,
+        });
+    }
+
+    Ok(ConversionResult {
+        from,
+        to,
+        output_files,
+    })
+}
+
+pub fn convert_image_to_encoded_files(
+    from: Format,
+    to: Format,
+    input_data: &[u8],
+    options: &ConvertOptions,
+) -> Result<Vec<EncodedFile>, MartiniError> {
     // 1. Loading & Decoding Phase
     let (tree, mut target_img) = if from == Format::Svg {
         let opt = usvg::Options::default();
@@ -63,37 +91,46 @@ pub fn convert_image(
     if to != Format::Favicon
         && let Some(ref img) = target_img
     {
-        let color_type = img.color();
-        let converted = match color_type {
-            ColorType::La8 | ColorType::La16 | ColorType::Rgba8 | ColorType::Rgba16 => {
-                DynamicImage::ImageRgba8(img.to_rgba8())
-            }
-            _ => DynamicImage::ImageRgb8(img.to_rgb8()),
-        };
-        target_img = Some(converted);
+        target_img = Some(standardize_color_format(img));
     }
 
     // 3. Dispatch to specific format strategy
-    let encoded_files = encode_image(from, to, tree.as_ref(), target_img.as_ref(), options)?;
+    encode_image(from, to, tree.as_ref(), target_img.as_ref(), options)
+}
 
-    let mut output_files = Vec::new();
-    for file in encoded_files {
-        if let Some(parent) = file.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+pub fn convert_dynamic_image_to_encoded_files(
+    from: Format,
+    to: Format,
+    mut img: DynamicImage,
+    options: &ConvertOptions,
+) -> Result<Vec<EncodedFile>, MartiniError> {
+    if to != Format::Favicon && (options.width.is_some() || options.height.is_some()) {
+        let (w, h) = calculate_dimensions(
+            img.width(),
+            img.height(),
+            options.width,
+            options.height,
+            options.no_upscale,
+        );
+        if (w, h) != (img.width(), img.height()) {
+            img = img.resize_exact(w, h, FilterType::Lanczos3);
         }
-        fs::write(&file.path, &file.bytes)?;
-        output_files.push(OutputFileMetadata {
-            path: file.path.to_string_lossy().to_string(),
-            size_bytes: file.bytes.len() as u64,
-            description: file.description,
-        });
     }
 
-    Ok(ConversionResult {
-        from,
-        to,
-        output_files,
-    })
+    if to != Format::Favicon {
+        img = standardize_color_format(&img);
+    }
+
+    encode_image(from, to, None, Some(&img), options)
+}
+
+fn standardize_color_format(img: &DynamicImage) -> DynamicImage {
+    match img.color() {
+        ColorType::La8 | ColorType::La16 | ColorType::Rgba8 | ColorType::Rgba16 => {
+            DynamicImage::ImageRgba8(img.to_rgba8())
+        }
+        _ => DynamicImage::ImageRgb8(img.to_rgb8()),
+    }
 }
 
 pub fn encode_image(
@@ -194,7 +231,11 @@ fn encode_with_format(
     })?;
     let mut bytes = Vec::new();
     let mut cursor = Cursor::new(&mut bytes);
-    target_img.write_to(&mut cursor, format)?;
+    if format == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(target_img.to_rgb8()).write_to(&mut cursor, format)?;
+    } else {
+        target_img.write_to(&mut cursor, format)?;
+    }
     Ok(vec![EncodedFile {
         path: options.output_path.clone(),
         bytes,
